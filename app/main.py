@@ -49,7 +49,9 @@ from .youtube import LOCK
 managed_event = None
 managed_lock = asyncio.Lock()
 app.include_router(broadcast_router(authenticate, mutation))
-from .livechat import router as chat_router
+from .livechat import router as chat_router, chat as chat_reader
+from . import dock
+from fastapi.responses import JSONResponse
 app.include_router(chat_router(authenticate))
 
 class Selection(BaseModel):
@@ -196,7 +198,7 @@ def public_about():
 
 @app.get("/privacy",response_class=HTMLResponse)
 def public_privacy():
-    return public_page("Privacy policy","""<p>Effective 3 December 2026. Bootneck Restream is a private streaming application operated by Bootneck. Contact: <a href="mailto:info@bootneckinc.com">info@bootneckinc.com</a>.</p><h2>Google and YouTube data</h2><p>When the administrator connects YouTube, the application requests YouTube account management permission through Google OAuth. It currently retrieves the authorised channel name and ID and stores these alongside OAuth access and refresh tokens. Tokens and channel details are stored encrypted on the self-hosted OVH server. The OAuth client credentials are stored separately with restricted file access. Google account passwords are not collected.</p><p>The application uses this information to establish and maintain the authorised YouTube connection. The application also retrieves upcoming broadcast details and video tags, creates scheduled broadcasts and updates metadata and thumbnails at the administrator's request. These details are displayed in the private dashboard; they are not persistently cached locally. When the private chat page is open, the application retrieves live YouTube chat messages, author names, channel identifiers, membership and moderator indicators, and paid message amounts. Up to 200 recent messages are held in temporary memory, not written to disk, and cleared on detected broadcast end or account change.</p><h2>Sharing and security</h2><p>Google user data is not sold or used for advertising. OAuth credentials are sent to Google to authenticate API requests; the connected channel details are shown to the authenticated administrator. OVH provides hosting infrastructure. The application also sends the operator's selected video and audio feed to configured streaming platforms using saved stream keys. Access is restricted to the administrator. Server infrastructure may retain operational logs.</p><h2>Retention and deletion</h2><p>OAuth data is retained while the account remains linked. Use Disconnect account in the dashboard to revoke access and remove the stored OAuth data, or revoke access through <a href="https://myaccount.google.com/permissions">Google account permissions</a>. If you revoke access through Google directly, contact the operator to remove the local stored copy. For deletion requests or privacy questions email <a href="mailto:info@bootneckinc.com">info@bootneckinc.com</a>.</p><p>Use of Google API data is subject to the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including applicable Limited Use requirements. See also <a href="https://policies.google.com/privacy">Google's privacy policy</a>.</p>""")
+    return public_page("Privacy policy","""<p>Effective 3 December 2026. Bootneck Restream is a private streaming application operated by Bootneck. Contact: <a href="mailto:info@bootneckinc.com">info@bootneckinc.com</a>.</p><h2>Google and YouTube data</h2><p>When the administrator connects YouTube, the application requests YouTube account management permission through Google OAuth. It currently retrieves the authorised channel name and ID and stores these alongside OAuth access and refresh tokens. Tokens and channel details are stored encrypted on the self-hosted OVH server. The OAuth client credentials are stored separately with restricted file access. Google account passwords are not collected.</p><p>The application uses this information to establish and maintain the authorised YouTube connection. The application also retrieves upcoming broadcast details and video tags, creates scheduled broadcasts and updates metadata and thumbnails at the administrator's request. These details are displayed in the private dashboard; they are not persistently cached locally. When the private chat page is open, the application retrieves live YouTube chat messages, author names, channel identifiers, membership and moderator indicators, and paid message amounts. Up to 200 recent messages are held in temporary memory, not written to disk, and cleared on detected broadcast end or account change.</p><h2>Sharing and security</h2><p>Google user data is not sold or used for advertising. OAuth credentials are sent to Google to authenticate API requests; the connected channel details are shown to the authenticated administrator. OVH provides hosting infrastructure. The application also sends the operator's selected video and audio feed to configured streaming platforms using saved stream keys. Access is restricted to the administrator and holders of a revocable read-only chat dock link for chat data only. Server infrastructure may retain operational logs.</p><h2>Retention and deletion</h2><p>OAuth data is retained while the account remains linked. Use Disconnect account in the dashboard to revoke access and remove the stored OAuth data, or revoke access through <a href="https://myaccount.google.com/permissions">Google account permissions</a>. If you revoke access through Google directly, contact the operator to remove the local stored copy. For deletion requests or privacy questions email <a href="mailto:info@bootneckinc.com">info@bootneckinc.com</a>.</p><p>Use of Google API data is subject to the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including applicable Limited Use requirements. See also <a href="https://policies.google.com/privacy">Google's privacy policy</a>.</p>""")
 
 @app.get("/terms",response_class=HTMLResponse)
 def public_terms():
@@ -258,3 +260,25 @@ async def managed_clear():
             await supervisor.stop("youtube")
             managed_event=None
         return {"cleared":True}
+
+
+@app.post("/api/chat/dock/rotate",dependencies=[Depends(mutation)])
+def rotate_chat_dock():
+    token=dock.rotate()
+    return JSONResponse({"url":"https://stream.bootneckhosting.com/chat/dock#"+token},headers=dock.HEADERS)
+
+@app.post("/api/chat/dock/revoke",dependencies=[Depends(mutation)])
+def revoke_chat_dock():
+    dock.revoke()
+    return JSONResponse({"revoked":True},headers=dock.HEADERS)
+
+@app.get("/chat/dock",response_class=HTMLResponse)
+def dock_shell():
+    return HTMLResponse(Path(__file__).with_name("chat.html").read_text(),headers=dock.HEADERS)
+
+@app.get("/api/chat/dock")
+def dock_messages(request:Request):
+    dock.check(request.headers.get("x-chat-token"))
+    data=chat_reader.read()
+    data["messages"]=[{k:v for k,v in m.items() if k!="author_id"} for m in data["messages"]]
+    return JSONResponse(data,headers=dock.HEADERS)
