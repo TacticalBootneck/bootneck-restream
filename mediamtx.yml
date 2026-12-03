@@ -12,20 +12,13 @@ authInternalUsers:
     pass: replace-at-runtime
     permissions:
       - action: publish
-        path: hd
-      - action: publish
-        path: qhd
+        path: live
   - user: any
     ips: []
     permissions:
       - action: read
-        path: hd
-      - action: read
-        path: qhd
+        path: live
 paths:
-  hd:
-    source: publisher
-    overridePublisher: false
-  qhd:
+  live:
     source: publisher
     overridePublisher: false
