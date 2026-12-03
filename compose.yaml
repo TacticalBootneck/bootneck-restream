@@ -18,6 +18,7 @@ services:
     volumes:
       - credentials:/data
       - ./secrets/youtube-oauth.json:/run/secrets/youtube-oauth.json:ro
+      - ./secrets/twitch-oauth.env:/run/secrets/twitch-oauth.env:ro
     ports:
       - "127.0.0.1:8090:8090"
     depends_on:
