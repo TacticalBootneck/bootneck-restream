@@ -5,6 +5,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certifi
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt && useradd --system --uid 10001 app
 COPY --chown=10001:10001 app /app/app
+RUN python -m grpc_tools.protoc -I/app/app --python_out=/app/app /app/app/yt_wire.proto && chown 10001:10001 /app/app/yt_wire_pb2.py
 RUN chmod -R u=rX,go= /app/app
 RUN mkdir -p /data && chown app /data && chmod 700 /data
 USER app
