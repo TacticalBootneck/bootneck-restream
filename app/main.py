@@ -32,6 +32,7 @@ def mutation(request: Request, user=Depends(authenticate)):
 
 class Selection(BaseModel):
     quality: str = "1440p"
+    bitrate: int = 6000
 
 @app.get("/", response_class=HTMLResponse)
 def index(user=Depends(authenticate)):
@@ -45,7 +46,7 @@ def status(user=Depends(authenticate)):
 @app.post("/api/start/{platform}", dependencies=[Depends(mutation)])
 async def start(platform: str, selection: Selection):
     try:
-        await supervisor.start(platform, selection.quality)
+        await supervisor.start(platform, selection.quality, selection.bitrate)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     return {"accepted": True}
@@ -59,4 +60,4 @@ async def stop(platform: str):
 
 @app.get("/chat", response_class=HTMLResponse)
 def chat(user=Depends(authenticate)):
-    return "<h1>Unified chat</h1><p>Private page reserved for chat adapters. Not connected yet.</p>"
+    return Path(__file__).with_name("chat.html").read_text()
