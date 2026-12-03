@@ -1,0 +1,31 @@
+logLevel: warn
+rtsp: yes
+rtspTransports: [tcp]
+rtmp: yes
+hls: no
+webrtc: no
+srt: no
+api: no
+authMethod: internal
+authInternalUsers:
+  - user: obs
+    pass: replace-at-runtime
+    permissions:
+      - action: publish
+        path: hd
+      - action: publish
+        path: qhd
+  - user: any
+    ips: []
+    permissions:
+      - action: read
+        path: hd
+      - action: read
+        path: qhd
+paths:
+  hd:
+    source: publisher
+    overridePublisher: false
+  qhd:
+    source: publisher
+    overridePublisher: false
