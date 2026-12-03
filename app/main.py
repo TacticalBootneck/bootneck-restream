@@ -168,3 +168,7 @@ def preview(asset: str, request: Request, user=Depends(authenticate)):
                 if not chunk: break
                 yield chunk
     return StreamingResponse(chunks(),media_type=upstream.headers.get("Content-Type","application/octet-stream"),headers={"Cache-Control":"private, no-store","X-Content-Type-Options":"nosniff"})
+
+@app.get("/assets/hls.min.js")
+def hls_script(user=Depends(authenticate)):
+    return Response(Path("/opt/player/hls.min.js").read_bytes(),media_type="application/javascript",headers={"X-Content-Type-Options":"nosniff"})
