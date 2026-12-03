@@ -23,12 +23,14 @@ async def lifespan(app):
         raise RuntimeError("ADMIN_PASSWORD must contain at least 16 characters")
     task = asyncio.create_task(watch_source())
     twitch_task = asyncio.create_task(twitch.worker())
+    youtube_chat_task = asyncio.create_task(chat_reader.worker())
     try:
         yield
     finally:
         task.cancel()
         twitch_task.cancel()
-        await asyncio.gather(task, twitch_task, return_exceptions=True)
+        youtube_chat_task.cancel()
+        await asyncio.gather(task, twitch_task, youtube_chat_task, return_exceptions=True)
         await supervisor.close()
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -281,7 +283,7 @@ def dock_shell():
     return HTMLResponse(Path(__file__).with_name("chat.html").read_text(),headers=dock.HEADERS)
 
 @app.get("/api/chat/dock")
-def dock_messages(request:Request):
+async def dock_messages(request:Request):
     dock.check(request.headers.get("x-chat-token"))
     data=chat_reader.read()
     data["messages"]=[{k:v for k,v in m.items() if k!="author_id"} for m in data["messages"]]
