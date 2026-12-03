@@ -76,15 +76,7 @@ def router(authenticate,mutation):
             return item
     @r.put("/api/youtube/broadcasts/{video_id}",dependencies=[Depends(mutation)])
     def metadata(video_id:str,item:Metadata):
-        with LOCK:
-            owned(video_id)
-            videos=api("videos",{"part":"snippet","id":video_id}).get("items",[])
-            if not videos: raise HTTPException(404,"Video metadata unavailable")
-            old=videos[0]["snippet"]
-            snippet={k:old[k] for k in ("categoryId","defaultLanguage","defaultAudioLanguage") if k in old}
-            snippet.update(title=item.title,description=item.description,tags=item.tags)
-            api("videos",{"part":"snippet"},"PUT",{"id":video_id,"snippet":snippet})
-            return {"saved":True}
+        return save_metadata(video_id,item)
     @r.post("/api/youtube/broadcasts/{video_id}/thumbnail",dependencies=[Depends(mutation)])
     async def thumbnail(video_id:str,request:Request):
         mime=request.headers.get("content-type","")
@@ -108,6 +100,34 @@ def router(authenticate,mutation):
             result=api("liveStreams",{"part":"id,snippet,status","mine":"true","maxResults":50})
             return {"streams":[{"id":x["id"],"title":x["snippet"]["title"],"state":x.get("status",{}).get("streamStatus")} for x in result.get("items",[])]}
     return r
+
+def choose_stream(event, streams, saved_key="", preferred_id=""):
+    """Prefer a previously bound horizontal ingest, then the saved/default key. Never guess among ambiguous streams."""
+    bound=event.get("contentDetails",{}).get("boundStreamId")
+    eligible=[s for s in streams if s.get("status",{}).get("streamStatus")!="active" and "vertical" not in s.get("snippet",{}).get("title","").casefold()]
+    for target in (preferred_id,bound):
+        if target:
+            matches=[s for s in eligible if s["id"]==target]
+            if len(matches)==1: return matches[0]["id"]
+            if target==preferred_id: raise HTTPException(409,"Preferred YouTube ingest unavailable; check Settings")
+    matches=[s for s in eligible if saved_key and s.get("cdn",{}).get("ingestionInfo",{}).get("streamName")==saved_key]
+    if len(matches)==1: return matches[0]["id"]
+    defaults=[s for s in eligible if s.get("snippet",{}).get("title","").strip().casefold()=="default stream key"]
+    if len(defaults)==1: return defaults[0]["id"]
+    if len(eligible)==1: return eligible[0]["id"]
+    raise HTTPException(409,"Could not identify a unique default YouTube ingest. Choose one in advanced settings.")
+
+def automatic_stream(video_id, saved_key="", preferred_id=""):
+    with LOCK:
+        event=owned(video_id)
+        items=[]
+        params={"part":"id,snippet,cdn,status","mine":"true","maxResults":50}
+        for _ in range(10):
+            page=api("liveStreams",params)
+            items.extend(page.get("items",[]))
+            if not page.get("nextPageToken"): break
+            params["pageToken"]=page["nextPageToken"]
+        return choose_stream(event,items,saved_key,preferred_id)
 
 def route_credentials(video_id, stream_id):
     """Bind only explicitly controlled events. Never modify visibility or auto-start."""
@@ -153,3 +173,23 @@ def transition(video_id, target):
         else:
             raise HTTPException(400,"Unsupported transition")
         return summary(api("liveBroadcasts/transition",{"part":PART,"id":video_id,"broadcastStatus":target},"POST"))
+
+def save_metadata(video_id,item):
+    with LOCK:
+        owned(video_id)
+        videos=api("videos",{"part":"snippet","id":video_id}).get("items",[])
+        if not videos: raise HTTPException(404,"Video metadata unavailable")
+        old=videos[0]["snippet"]
+        tags=list(dict.fromkeys(t.strip() for t in item.tags if t.strip()))
+        if sum(len(t)+(2 if " " in t else 0) for t in tags)+max(0,len(tags)-1)>500:
+            raise HTTPException(400,"YouTube tags exceed the 500-character total limit")
+        snippet={k:old[k] for k in ("categoryId","defaultLanguage","defaultAudioLanguage") if k in old}
+        snippet.update(title=item.title.strip(),description=item.description,tags=tags)
+        api("videos",{"part":"snippet"},"PUT",{"id":video_id,"snippet":snippet})
+        items=api("videos",{"part":"snippet","id":video_id}).get("items",[])
+        if not items: raise HTTPException(502,"Metadata write accepted but readback unavailable")
+        actual=items[0]["snippet"]
+        verified={"title":actual.get("title")==snippet["title"],"description":actual.get("description","")==snippet["description"],"tags":sorted(actual.get("tags",[]))==sorted(tags)}
+        if not all(verified.values()):
+            raise HTTPException(409,{"message":"YouTube metadata did not match after saving","verified":verified})
+        return {"saved":True,"verified":verified,"actual":{"title":actual["title"],"description":actual.get("description",""),"tags":actual.get("tags",[])}}
