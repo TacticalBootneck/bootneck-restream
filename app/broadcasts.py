@@ -93,7 +93,7 @@ def router(authenticate,mutation):
         async for chunk in request.stream():
             data.extend(chunk)
             if len(data)>2*1024*1024: raise HTTPException(413,"Thumbnail exceeds 2 MiB")
-        if not (mime=="image/png" and data.startswith(b"\\x89PNG\\r\\n\\x1a\\n") or mime=="image/jpeg" and data.startswith(b"\\xff\\xd8")):
+        if not (mime=="image/png" and data.startswith(bytes.fromhex("89504e470d0a1a0a")) or mime=="image/jpeg" and data.startswith(bytes.fromhex("ffd8ff"))):
             raise HTTPException(400,"Invalid image")
         import asyncio
         def upload():
