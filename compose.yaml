@@ -4,8 +4,10 @@ services:
     restart: unless-stopped
     volumes:
       - ./secrets/mediamtx.yml:/mediamtx.yml:ro
+      - ./secrets/tls:/tls:ro
     ports:
       - "127.0.0.1:1935:1935"
+      - "${RTMPS_BIND_IP:-127.0.0.1}:1936:1936"
     cpus: 0.5
     mem_limit: 256m
   dashboard:
