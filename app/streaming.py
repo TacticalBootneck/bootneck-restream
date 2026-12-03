@@ -31,11 +31,11 @@ class Supervisor:
         self.states = {}
         self.lock = asyncio.Lock()
 
-    async def start(self, platform, quality, bitrate=6000):
+    async def start(self, platform, quality, bitrate=6000, credentials=None):
         if platform != "youtube" and os.getenv("ALLOW_CPU_TRANSCODE") != "1":
             raise ValueError("CPU transcoding disabled until server benchmark passes")
-        args = command(platform, quality, os.getenv(platform.upper()+"_URL", ""),
-                       os.getenv(platform.upper()+"_KEY", ""), bitrate)
+        credentials = credentials or {"url":os.getenv(platform.upper()+"_URL", ""), "key":os.getenv(platform.upper()+"_KEY", "")}
+        args = command(platform, quality, credentials["url"], credentials["key"], bitrate)
         async with self.lock:
             if platform != "youtube" and any(p != "youtube" and not t.done() for p,t in self.tasks.items()):
                 raise ValueError("Only one CPU encoding worker allowed pending benchmark")
