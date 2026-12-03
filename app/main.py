@@ -44,7 +44,10 @@ def mutation(request: Request, user=Depends(authenticate)):
 
 from .youtube import router as youtube_router
 app.include_router(youtube_router(authenticate, mutation))
-from .broadcasts import router as broadcast_router
+from .broadcasts import router as broadcast_router, route_credentials, transition, owned, summary
+from .youtube import LOCK
+managed_event = None
+managed_lock = asyncio.Lock()
 app.include_router(broadcast_router(authenticate, mutation))
 
 class Selection(BaseModel):
@@ -64,6 +67,7 @@ def status(user=Depends(authenticate)):
 async def start(platform: str, selection: Selection):
     try:
         if platform not in PLATFORMS: raise ValueError('Unknown platform')
+        if platform == 'youtube' and managed_event: raise ValueError('Managed event selected; use Broadcasts controls')
         await supervisor.start(platform, selection.quality, selection.bitrate, connections.get(platform))
     except ValueError as exc:
         raise HTTPException(400, str(exc))
@@ -140,6 +144,7 @@ async def watch_source():
             if previous is False and ready:
                 for p in PLATFORMS:
                     try:
+                        if p == 'youtube' and managed_event: continue
                         cfg=connections.get(p)
                         if cfg["auto"] and cfg["key"]:
                             await supervisor.start(p,"1440p" if p=="youtube" else "1080p",cfg["bitrate"],cfg)
@@ -194,3 +199,60 @@ def public_privacy():
 @app.get("/terms",response_class=HTMLResponse)
 def public_terms():
     return public_page("Terms of service","""<p>Effective 3 December 2026. Bootneck Restream is a private streaming management tool for authorised operator use. No public accounts or paid subscriptions are offered.</p><p>Use the service only with accounts, streams and content you are authorised to manage. Users must comply with applicable platform terms, including the <a href="https://www.youtube.com/t/terms">YouTube Terms of Service</a>. YouTube API Services are used by this application.</p><p>The service is provided as available; availability and third-party platform access are not guaranteed. Nothing in these terms excludes rights that cannot lawfully be excluded. Access may be withdrawn for security or operational reasons.</p><p>For questions contact <a href="mailto:info@bootneckinc.com">info@bootneckinc.com</a>.</p>""")
+
+
+class ManagedSelection(BaseModel):
+    video_id: str
+    stream_id: str
+
+@app.get("/api/youtube/managed")
+def managed_status(user=Depends(authenticate)):
+    return {"video_id":managed_event, "worker":supervisor.states.get("youtube",{}).get("state","stopped")}
+
+@app.post("/api/youtube/managed/prepare",dependencies=[Depends(mutation)])
+async def prepare_managed(item:ManagedSelection):
+    global managed_event
+    async with managed_lock:
+        if managed_event or source_state["ready"] or not source_state["known"] or "youtube" in supervisor.tasks:
+            raise HTTPException(409,"Stop OBS and clear existing managed selection first")
+        managed_event=item.video_id
+        try:
+            credentials=await asyncio.to_thread(route_credentials,item.video_id,item.stream_id)
+            await supervisor.start("youtube","1440p",6000,credentials)
+        except BaseException:
+            managed_event=None
+            raise
+        return {"prepared":True,"video_id":managed_event}
+
+@app.post("/api/youtube/managed/live",dependencies=[Depends(mutation)])
+async def managed_live():
+    async with managed_lock:
+        if not managed_event or not source_state["ready"] or "youtube" not in supervisor.tasks:
+            raise HTTPException(409,"Prepare event and start OBS first")
+        return await asyncio.to_thread(transition,managed_event,"live")
+
+@app.post("/api/youtube/managed/end",dependencies=[Depends(mutation)])
+async def managed_end():
+    global managed_event
+    async with managed_lock:
+        if not managed_event: raise HTTPException(409,"No managed event")
+        result=await asyncio.to_thread(transition,managed_event,"complete")
+        await supervisor.stop("youtube")
+        managed_event=None
+        return result
+
+@app.post("/api/youtube/managed/clear",dependencies=[Depends(mutation)])
+async def managed_clear():
+    global managed_event
+    async with managed_lock:
+        if source_state["ready"] or not source_state["known"]:
+            raise HTTPException(409,"Stop OBS first")
+        if managed_event:
+            def check():
+                with LOCK: return summary(owned(managed_event))
+            item=await asyncio.to_thread(check)
+            if item["state"] in ("live","testing","liveStarting","testStarting"):
+                raise HTTPException(409,"End the broadcast in Studio or use End broadcast")
+            await supervisor.stop("youtube")
+            managed_event=None
+        return {"cleared":True}
