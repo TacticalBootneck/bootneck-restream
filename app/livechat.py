@@ -1,94 +1,126 @@
-"""Shared, on-demand YouTube chat reader with bounded in-memory history."""
+"""Shared low-latency chat reader, with REST fallback."""
+import asyncio
 import time
-import threading
+import grpc
+from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException
-from .broadcasts import api, owned
-from .youtube import LOCK, load
-from . import twitch
+from .broadcasts import api
+from .youtube import LOCK, load, access_token
+from . import twitch, yt_wire_pb2 as wire
+
+def timestamp(m):
+    try: return datetime.fromisoformat(m.get("time","").replace("Z","+00:00")).timestamp()
+    except (ValueError,TypeError,AttributeError): return 0
 
 class Chat:
     def __init__(self):
-        self.lock=threading.Lock()
+        self.last_view=0
         self.reset()
     def reset(self):
-        self.video=None
         self.channel=None
         self.chat_id=None
         self.page=None
         self.messages={}
-        self.next_at=0
         self.status="Waiting for a live YouTube broadcast"
-    def snapshot(self):
-        tw_status,tw_messages=twitch.snapshot()
-        merged=sorted(list(self.messages.values())+tw_messages,key=lambda m:m.get("time") or "")[-400:]
-        return {"youtube":self.status,"twitch":tw_status,"messages":merged}
     def read(self):
-        with self.lock, LOCK:
+        self.last_view=time.monotonic()
+        tw_status,tw_messages=twitch.snapshot()
+        return {"youtube":self.status,"twitch":tw_status,"messages":sorted(list(self.messages.values())+tw_messages,key=timestamp)[-400:]}
+    def apply(self, items):
+        for item in items:
+            s=item.get("snippet",{}); a=item.get("authorDetails",{}); kind=s.get("type")
+            if kind in ("messageDeletedEvent","tombstone"):
+                self.messages.pop(s.get("messageDeletedDetails",{}).get("deletedMessageId",item["id"]),None)
+                continue
+            if kind=="userBannedEvent":
+                banned=s.get("userBannedDetails",{}).get("bannedUserDetails",{}).get("channelId")
+                if banned: self.messages={k:v for k,v in self.messages.items() if v.get("author_id")!=banned}
+                continue
+            if not s.get("displayMessage"): continue
+            badges=[label for field,label in (("isChatOwner","Owner"),("isChatModerator","Mod"),("isChatSponsor","Member"),("isVerified","Verified")) if a.get(field)]
+            paid=s.get("superChatDetails",s.get("superStickerDetails",{})).get("amountDisplayString")
+            self.messages[item["id"]]={"id":item["id"],"platform":"YouTube","author":a.get("displayName") or "YouTube","author_id":a.get("channelId"),"text":s["displayMessage"],"time":s.get("publishedAt"),"badges":badges,"paid":paid}
+        while len(self.messages)>200: self.messages.pop(next(iter(self.messages)))
+    def discover(self):
+        with LOCK:
             channel=load().get("channel",{}).get("id")
-            if channel!=self.channel:
-                self.reset()
-                self.channel=channel
-            if not channel:
-                self.status="Connect YouTube in Settings"
-                return self.snapshot()
-            now=time.monotonic()
-            if now<self.next_at:
-                return self.snapshot()
-            self.next_at=now+15
+            if not channel: return None,None
+            events=api("liveBroadcasts",{"part":"snippet,status","broadcastStatus":"active","broadcastType":"all","maxResults":50}).get("items",[])
+            active=[e for e in events if e.get("status",{}).get("lifeCycleStatus")=="live" and e.get("snippet",{}).get("liveChatId")]
+            return channel,active[0]["snippet"]["liveChatId"] if len(active)==1 else None
+    def credentials(self):
+        with LOCK: return load().get("channel",{}).get("id"),access_token()
+    async def stream(self):
+        channel,token=await asyncio.to_thread(self.credentials)
+        if channel!=self.channel: return
+        async with grpc.aio.secure_channel("dns:///youtube.googleapis.com:443",grpc.ssl_channel_credentials()) as conn:
+            rpc=conn.unary_stream("/youtube.api.v3.V3DataLiveChatMessageService/StreamList",request_serializer=wire.Request.SerializeToString,response_deserializer=wire.Response.FromString)
+            request=wire.Request(live_chat_id=self.chat_id,part=["id","snippet","authorDetails"])
+            if self.page: request.page_token=self.page
+            call=rpc(request,metadata=(("authorization","Bearer "+token),),timeout=900)
+            self.status="Connecting (streaming)"
             try:
-                if not self.chat_id:
-                    events=api("liveBroadcasts",{"part":"snippet,status","broadcastStatus":"active","broadcastType":"all","maxResults":50}).get("items",[])
-                    active=[e for e in events if e.get("status",{}).get("lifeCycleStatus")=="live" and e.get("snippet",{}).get("liveChatId")]
-                    if len(active)!=1:
-                        self.status="No live chat available" if not active else "Multiple live events; select one explicitly"
-                        self.next_at=now+30
-                        return self.snapshot()
-                    event=active[0]
-                    if event["id"]!=self.video:
-                        self.messages.clear()
-                    self.video=event["id"]
-                    self.chat_id=event["snippet"]["liveChatId"]
-                    self.page=None
-                params={"liveChatId":self.chat_id,"part":"id,snippet,authorDetails","maxResults":200}
+                while time.monotonic()-self.last_view<45:
+                    task=asyncio.ensure_future(call.read())
+                    try:
+                        while not task.done():
+                            await asyncio.wait({task},timeout=2)
+                            if time.monotonic()-self.last_view>=45 or await asyncio.to_thread(lambda:load().get("channel",{}).get("id"))!=self.channel:
+                                return
+                        response=task.result()
+                    finally:
+                        if not task.done(): task.cancel(); await asyncio.gather(task,return_exceptions=True)
+                    if response is grpc.aio.EOF: return
+                    self.status="Connected · streaming"
+                    if response.next_page_token: self.page=response.next_page_token
+                    items=[]
+                    for x in response.items:
+                        s=x.snippet; a=x.author_details
+                        if s.type==4: self.chat_id=None; self.messages.clear(); return
+                        items.append({"id":x.id,"snippet":{"type":{2:"tombstone",10:"userBannedEvent"}.get(s.type,"message"),"displayMessage":s.display_message,"publishedAt":s.published_at,"userBannedDetails":{"bannedUserDetails":{"channelId":s.user_banned_details.banned_user_details.channel_id}},"superChatDetails":{"amountDisplayString":s.super_chat_details.amount_display_string or s.super_sticker_details.amount_display_string}},"authorDetails":{"displayName":a.display_name,"channelId":a.channel_id or s.author_channel_id,"isChatOwner":a.is_chat_owner,"isChatModerator":a.is_chat_moderator,"isChatSponsor":a.is_chat_sponsor,"isVerified":a.is_verified}})
+                    self.apply(items)
+                    if response.offline_at: self.chat_id=None; self.messages.clear(); return
+            finally: call.cancel()
+    async def worker(self):
+        fallback_until=0
+        while True:
+            try:
+                if time.monotonic()-self.last_view>=45:
+                    self.reset(); await asyncio.sleep(2); continue
+                channel,cid=await asyncio.to_thread(self.discover)
+                if channel!=self.channel or cid!=self.chat_id:
+                    self.reset(); self.channel=channel; self.chat_id=cid
+                if not cid:
+                    self.status="No live chat available" if channel else "Connect YouTube in Settings"
+                    await asyncio.sleep(15); continue
+                if time.monotonic()>=fallback_until:
+                    try:
+                        await self.stream()
+                        await asyncio.sleep(2)
+                        continue
+                    except grpc.aio.AioRpcError as e:
+                        if e.code()==grpc.StatusCode.RESOURCE_EXHAUSTED:
+                            self.status="YouTube quota/rate limit; backing off"; await asyncio.sleep(60); continue
+                        if e.code()==grpc.StatusCode.DEADLINE_EXCEEDED: continue
+                        self.page=None
+                        fallback_until=time.monotonic()+300
+                params={"liveChatId":cid,"part":"id,snippet,authorDetails","maxResults":200}
                 if self.page: params["pageToken"]=self.page
-                result=api("liveChat/messages",params)
+                result=await asyncio.to_thread(api,"liveChat/messages",params)
                 self.page=result.get("nextPageToken")
-                self.next_at=time.monotonic()+max(15,result.get("pollingIntervalMillis",15000)/1000)
-                for item in result.get("items",[]):
-                    s=item.get("snippet",{})
-                    a=item.get("authorDetails",{})
-                    kind=s.get("type","")
-                    if kind=="messageDeletedEvent":
-                        self.messages.pop(s.get("messageDeletedDetails",{}).get("deletedMessageId"),None)
-                        continue
-                    if kind=="userBannedEvent":
-                        banned=s.get("userBannedDetails",{}).get("bannedUserDetails",{}).get("channelId")
-                        if banned:
-                            self.messages={k:v for k,v in self.messages.items() if v.get("author_id")!=banned}
-                        continue
-                    if not s.get("displayMessage"): continue
-                    badges=[label for field,label in (("isChatOwner","Owner"),("isChatModerator","Mod"),("isChatSponsor","Member"),("isVerified","Verified")) if a.get(field)]
-                    paid=s.get("superChatDetails",s.get("superStickerDetails",{})).get("amountDisplayString")
-                    self.messages[item["id"]]={"id":item["id"],"platform":"YouTube","author":a.get("displayName","YouTube"),"author_id":a.get("channelId"),"text":s["displayMessage"],"time":s.get("publishedAt"),"badges":badges,"paid":paid}
-                while len(self.messages)>200: self.messages.pop(next(iter(self.messages)))
-                self.status="Connected"
-                if result.get("offlineAt"):
-                    self.chat_id=None
-                    self.status="Broadcast ended"
-                    self.messages.clear()
-                    self.next_at=time.monotonic()+30
-            except HTTPException as e:
-                self.status=str(e.detail)
-                self.next_at=time.monotonic()+60
-                if any(x in self.status for x in ("liveChatEnded","liveChatDisabled","liveChatNotFound","forbidden")):
-                    self.chat_id=None
-                    self.messages.clear()
-            return self.snapshot()
+                self.apply(result.get("items",[]))
+                self.status="Connected · polling fallback"
+                if result.get("offlineAt"): self.reset()
+                await asyncio.sleep(max(5,result.get("pollingIntervalMillis",5000)/1000))
+            except asyncio.CancelledError: raise
+            except Exception:
+                self.status="YouTube chat unavailable; retrying"; self.page=None
+                await asyncio.sleep(30)
 
 chat=Chat()
 def router(authenticate):
     r=APIRouter()
     @r.get("/api/chat")
-    def messages(user=Depends(authenticate)):
+    async def messages(user=Depends(authenticate)):
         return chat.read()
     return r
