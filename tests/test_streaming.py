@@ -3,11 +3,11 @@ from app.streaming import command
 class CommandTests(unittest.TestCase):
     def test_default(self):
         args=command("twitch","1080p","rtmp://live.twitch.tv/app","test_key")
-        self.assertIn("rtsp://media:8554/live",args)
+        self.assertIn("rtmp://media:1935/live",args)
         self.assertIn("libx264",args)
         self.assertIn("6000k",args)
     def test_youtube_qhd(self):
-        self.assertIn("rtsp://media:8554/live",command("youtube","1440p","rtmps://example.com/live","test"))
+        self.assertIn("rtmp://media:1935/live",command("youtube","1440p","rtmps://example.com/live","test"))
     def test_twitch_qhd_rejected(self):
         with self.assertRaises(ValueError):
             command("twitch","1440p","rtmp://example.com/live","test")
