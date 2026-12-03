@@ -31,7 +31,7 @@ def mutation(request: Request, user=Depends(authenticate)):
         raise HTTPException(403, "Missing action header")
 
 class Selection(BaseModel):
-    quality: str = "1080p"
+    quality: str = "1440p"
 
 @app.get("/", response_class=HTMLResponse)
 def index(user=Depends(authenticate)):
