@@ -4,6 +4,7 @@ import threading
 from fastapi import APIRouter, Depends, HTTPException
 from .broadcasts import api, owned
 from .youtube import LOCK, load
+from . import twitch
 
 class Chat:
     def __init__(self):
@@ -18,7 +19,9 @@ class Chat:
         self.next_at=0
         self.status="Waiting for a live YouTube broadcast"
     def snapshot(self):
-        return {"youtube":self.status,"twitch":"Not connected","kick":"Not connected","messages":list(self.messages.values())}
+        tw_status,tw_messages=twitch.snapshot()
+        merged=sorted(list(self.messages.values())+tw_messages,key=lambda m:m.get("time") or "")[-400:]
+        return {"youtube":self.status,"twitch":tw_status,"messages":merged}
     def read(self):
         with self.lock, LOCK:
             channel=load().get("channel",{}).get("id")
