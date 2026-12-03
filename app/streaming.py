@@ -18,7 +18,7 @@ def command(platform: str, quality: str, url: str, key: str, bitrate: int = 6000
         raise ValueError("Missing or invalid stream key")
     if not 1000 <= bitrate <= (8000 if platform == "kick" else 6000) and platform != "youtube":
         raise ValueError("Invalid output bitrate")
-    encoding = ["-c", "copy"] if platform == "youtube" else ["-vf", "scale=1920:1080", "-r", "60", "-c:v", "libx264", "-preset", "veryfast", "-threads", "4", "-pix_fmt", "yuv420p", "-b:v", f"{bitrate}k", "-maxrate", f"{bitrate}k", "-bufsize", f"{bitrate*2}k", "-g", "120", "-c:a", "aac", "-b:a", "160k"]
+    encoding = ["-c", "copy"] if platform == "youtube" else ["-vf", "scale=1920:1080", "-r", "60", "-c:v", "libx264", "-preset", "veryfast", "-threads", "4", "-pix_fmt", "yuv420p", "-b:v", f"{bitrate}k", "-minrate", f"{bitrate}k", "-x264-params", "nal-hrd=cbr", "-maxrate", f"{bitrate}k", "-bufsize", f"{bitrate*2}k", "-g", "120", "-c:a", "aac", "-b:a", "160k"]
     return ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
             "-rw_timeout", "10000000",
             "-i", "rtmp://media:1935/live", "-map", "0:v:0", "-map", "0:a:0",
