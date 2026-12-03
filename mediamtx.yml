@@ -1,8 +1,12 @@
-logLevel: warn
+logLevel: info
 rtsp: yes
 rtspTransports: [tcp]
 rtmp: yes
-hls: no
+hls: yes
+hlsAddress: :8888
+hlsVariant: fmp4
+hlsSegmentDuration: 2s
+hlsSegmentCount: 5
 webrtc: no
 srt: no
 api: yes
