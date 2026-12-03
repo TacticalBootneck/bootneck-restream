@@ -1,0 +1,39 @@
+// Wire-compatible subset of Google's published stream_list.proto (Apache 2.0).
+// https://developers.google.com/youtube/data/live/streaming-live-chat
+syntax = "proto2";
+package youtube.api.v3;
+message Request {
+ optional string live_chat_id = 1;
+ optional string page_token = 99;
+ repeated string part = 100;
+}
+message Response {
+ optional string offline_at = 2;
+ optional string next_page_token = 100602;
+ repeated Item items = 1007;
+}
+message Item {
+ optional string id = 101;
+ optional Snippet snippet = 2;
+ optional Author author_details = 3;
+}
+message Author {
+ optional string channel_id = 10101;
+ optional string display_name = 103;
+ optional bool is_verified = 4;
+ optional bool is_chat_owner = 5;
+ optional bool is_chat_sponsor = 6;
+ optional bool is_chat_moderator = 7;
+}
+message Snippet {
+ optional int32 type = 1;
+ optional string author_channel_id = 301;
+ optional string published_at = 4;
+ optional string display_message = 16;
+ optional Ban user_banned_details = 22;
+ optional Paid super_chat_details = 27;
+ optional Paid super_sticker_details = 28;
+}
+message Ban { optional Profile banned_user_details = 1; }
+message Profile { optional string channel_id = 101; }
+message Paid { optional string amount_display_string = 3; }
