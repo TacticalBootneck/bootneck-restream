@@ -1,4 +1,4 @@
-"""Independent supervised passthrough workers. No automatic transcoding."""
+"""Single ingest; independent passthrough and explicitly enabled CPU transcode workers."""
 import asyncio
 import os
 import re
@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 
 PLATFORMS = ("youtube", "twitch", "kick")
 
-def command(platform: str, quality: str, url: str, key: str) -> list[str]:
+def command(platform: str, quality: str, url: str, key: str, bitrate: int = 6000) -> list[str]:
     if platform not in PLATFORMS:
         raise ValueError("Unknown platform")
     if quality not in ("1080p", "1440p") or (quality == "1440p" and platform != "youtube"):
@@ -16,11 +16,13 @@ def command(platform: str, quality: str, url: str, key: str) -> list[str]:
         raise ValueError("Invalid ingest URL")
     if not re.fullmatch(r"[A-Za-z0-9_./=-]+", key):
         raise ValueError("Missing or invalid stream key")
-    source = "qhd" if quality == "1440p" else "hd"
+    if not 1000 <= bitrate <= (8000 if platform == "kick" else 6000) and platform != "youtube":
+        raise ValueError("Invalid output bitrate")
+    encoding = ["-c", "copy"] if platform == "youtube" else ["-vf", "scale=1920:1080", "-r", "60", "-c:v", "libx264", "-preset", "veryfast", "-threads", "4", "-pix_fmt", "yuv420p", "-b:v", f"{bitrate}k", "-maxrate", f"{bitrate}k", "-bufsize", f"{bitrate*2}k", "-g", "120", "-c:a", "aac", "-b:a", "160k"]
     return ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
             "-rtsp_transport", "tcp", "-rw_timeout", "10000000",
-            "-i", f"rtsp://media:8554/{source}", "-map", "0:v:0", "-map", "0:a:0",
-            "-c", "copy", "-f", "flv", "-rw_timeout", "10000000",
+            "-i", "rtsp://media:8554/live", "-map", "0:v:0", "-map", "0:a:0",
+            *encoding, "-f", "flv", "-rw_timeout", "10000000",
             url.rstrip("/") + "/" + key]
 
 class Supervisor:
@@ -29,10 +31,14 @@ class Supervisor:
         self.states = {}
         self.lock = asyncio.Lock()
 
-    async def start(self, platform, quality):
+    async def start(self, platform, quality, bitrate=6000):
+        if platform != "youtube" and os.getenv("ALLOW_CPU_TRANSCODE") != "1":
+            raise ValueError("CPU transcoding disabled until server benchmark passes")
         args = command(platform, quality, os.getenv(platform.upper()+"_URL", ""),
-                       os.getenv(platform.upper()+"_KEY", ""))
+                       os.getenv(platform.upper()+"_KEY", ""), bitrate)
         async with self.lock:
+            if platform != "youtube" and any(p != "youtube" and not t.done() for p,t in self.tasks.items()):
+                raise ValueError("Only one CPU encoding worker allowed pending benchmark")
             if platform in self.tasks and not self.tasks[platform].done():
                 raise ValueError("Destination already running")
             self.states[platform] = {"state": "waiting", "source": quality}
