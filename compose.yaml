@@ -17,6 +17,7 @@ services:
     env_file: .env
     volumes:
       - credentials:/data
+      - ./secrets/youtube-oauth.json:/run/secrets/youtube-oauth.json:ro
     ports:
       - "127.0.0.1:8090:8090"
     depends_on:
