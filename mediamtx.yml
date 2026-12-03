@@ -5,7 +5,8 @@ rtmp: yes
 hls: no
 webrtc: no
 srt: no
-api: no
+api: yes
+apiAddress: :9997
 authMethod: internal
 authInternalUsers:
   - user: obs
@@ -18,6 +19,7 @@ authInternalUsers:
     permissions:
       - action: read
         path: live
+      - action: api
 paths:
   live:
     source: publisher
