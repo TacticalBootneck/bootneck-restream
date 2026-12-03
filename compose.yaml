@@ -19,8 +19,9 @@ services:
       - "127.0.0.1:8090:8090"
     depends_on:
       - media
-    cpus: 1.5
-    mem_limit: 1536m
+    cpus: 4.0
+    mem_limit: 2g
+    memswap_limit: 2g
     logging:
       options:
         max-size: "10m"
