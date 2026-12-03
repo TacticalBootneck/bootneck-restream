@@ -1,4 +1,9 @@
 import os
+import asyncio
+import json
+import urllib.request
+from urllib.parse import urlsplit
+from . import connections
 import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -14,8 +19,13 @@ security = HTTPBasic()
 async def lifespan(app):
     if len(os.getenv("ADMIN_PASSWORD", "")) < 16:
         raise RuntimeError("ADMIN_PASSWORD must contain at least 16 characters")
-    yield
-    await supervisor.close()
+    task = asyncio.create_task(watch_source())
+    try:
+        yield
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await supervisor.close()
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -41,12 +51,13 @@ def index(user=Depends(authenticate)):
 @app.get("/api/status")
 def status(user=Depends(authenticate)):
     return {p: {**supervisor.states.get(p, {"state": "stopped"}),
-                "configured": bool(os.getenv(p.upper()+"_KEY") and os.getenv(p.upper()+"_URL"))} for p in PLATFORMS}
+                "configured": bool(connections.get(p)["key"] and connections.get(p)["url"])} for p in PLATFORMS}
 
 @app.post("/api/start/{platform}", dependencies=[Depends(mutation)])
 async def start(platform: str, selection: Selection):
     try:
-        await supervisor.start(platform, selection.quality, selection.bitrate)
+        if platform not in PLATFORMS: raise ValueError('Unknown platform')
+        await supervisor.start(platform, selection.quality, selection.bitrate, connections.get(platform))
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     return {"accepted": True}
@@ -61,3 +72,68 @@ async def stop(platform: str):
 @app.get("/chat", response_class=HTMLResponse)
 def chat(user=Depends(authenticate)):
     return Path(__file__).with_name("chat.html").read_text()
+
+class Connection(BaseModel):
+    key: str = ""
+    url: str
+    auto: bool = False
+    bitrate: int = 6000
+    clear: bool = False
+
+@app.get("/api/connections")
+def connection_list(user=Depends(authenticate)):
+    return {p: {k:v for k,v in connections.get(p).items() if k!="key"} | {"configured":bool(connections.get(p)["key"])} for p in PLATFORMS}
+
+@app.post("/api/connections/{platform}", dependencies=[Depends(mutation)])
+async def update_connection(platform: str, item: Connection):
+    if platform not in PLATFORMS: raise HTTPException(404)
+    if platform in supervisor.tasks and not supervisor.tasks[platform].done():
+        raise HTTPException(409,"Stop destination before editing")
+    allowed={"youtube":{"rtmps://a.rtmps.youtube.com:443/live2","rtmps://b.rtmps.youtube.com:443/live2"},"twitch":{"rtmp://live.twitch.tv/app","rtmps://live.twitch.tv/app"},"kick":{connections.URLS["kick"]}}
+    if item.url not in allowed[platform]: raise HTTPException(400,"Unsupported ingest endpoint")
+    import re
+    key="" if item.clear else (item.key or connections.get(platform)["key"])
+    if key and (len(key)>512 or not re.fullmatch(r"[A-Za-z0-9_./=-]+",key)):
+        raise HTTPException(400,"Invalid stream key format")
+    if item.auto and not key: raise HTTPException(400,"Configure a stream key first")
+    if not 1000<=item.bitrate<=(8000 if platform=="kick" else 6000): raise HTTPException(400,"Invalid bitrate")
+    data=connections.load()
+    data[platform]={"key":key,"url":item.url,"auto":item.auto,"bitrate":item.bitrate}
+    connections.save(data)
+    return {"saved":True}
+
+source_state={"ready":False,"known":False}
+def read_source():
+    try:
+        with urllib.request.urlopen("http://media:9997/v3/paths/get/live",timeout=2) as response:
+            return bool(json.load(response).get("ready"))
+    except urllib.error.HTTPError as e:
+        if e.code==404: return False
+        return None
+    except (OSError,ValueError): return None
+
+@app.get("/api/input")
+def input_state(user=Depends(authenticate)):
+    return source_state
+
+async def watch_source():
+    previous=None
+    auto_workers=set()
+    while True:
+        ready=await asyncio.to_thread(read_source)
+        source_state.update(ready=bool(ready),known=ready is not None)
+        if ready is not None:
+            if previous is False and ready:
+                for p in PLATFORMS:
+                    try:
+                        cfg=connections.get(p)
+                        if cfg["auto"] and cfg["key"]:
+                            await supervisor.start(p,"1440p" if p=="youtube" else "1080p",cfg["bitrate"],cfg)
+                            auto_workers.add(p)
+                    except (ValueError,OSError):
+                        if p not in supervisor.tasks: supervisor.states[p]={"state":"Auto-start blocked"}
+            if previous is True and not ready:
+                for p in list(auto_workers): await supervisor.stop(p)
+                auto_workers.clear()
+            previous=ready
+        await asyncio.sleep(2)
