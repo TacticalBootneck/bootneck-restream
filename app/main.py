@@ -331,7 +331,26 @@ def dock_shell():
 
 @app.get("/api/chat/dock")
 async def dock_messages(request:Request):
-    dock.check(request.headers.get("x-chat-token"))
+    token=request.headers.get("x-chat-token")
+    write=request.headers.get("x-chat-mode")=="write"
+    dock.check(token,write=write)
     data=chat_reader.read()
     data["messages"]=[{k:v for k,v in m.items() if k!="author_id"} for m in data["messages"]]
     return JSONResponse(data,headers=dock.HEADERS)
+
+
+@app.post("/api/chat/dock/write/rotate",dependencies=[Depends(mutation)])
+def rotate_write_dock():
+    token=dock.rotate(write=True)
+    return JSONResponse({"url":"https://stream.bootneckhosting.com/chat/dock#write:"+token},headers=dock.HEADERS)
+
+@app.post("/api/chat/dock/write/revoke",dependencies=[Depends(mutation)])
+def revoke_write_dock():
+    dock.revoke(write=True)
+    return JSONResponse({"revoked":True},headers=dock.HEADERS)
+
+@app.post("/api/chat/dock/send")
+def dock_send(item:platform_actions.ChatMessage,request:Request):
+    if request.headers.get("x-bootneck-action")!="1": raise HTTPException(403,"Missing action header")
+    dock.check(request.headers.get("x-chat-token"),write=True)
+    return JSONResponse(platform_actions.send(item),headers=dock.HEADERS)
