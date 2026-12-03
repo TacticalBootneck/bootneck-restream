@@ -1,5 +1,7 @@
 import os
 import asyncio
+import time
+import re
 import json
 import urllib.request
 from urllib.parse import urlsplit
@@ -8,7 +10,7 @@ import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
 from fastapi import FastAPI, Depends, HTTPException, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel
 from .streaming import Supervisor, PLATFORMS
@@ -106,9 +108,9 @@ source_state={"ready":False,"known":False}
 def read_source():
     try:
         with urllib.request.urlopen("http://media:9997/v3/paths/get/live",timeout=2) as response:
-            return bool(json.load(response).get("ready"))
+            return json.load(response)
     except urllib.error.HTTPError as e:
-        if e.code==404: return False
+        if e.code==404: return {"ready":False}
         return None
     except (OSError,ValueError): return None
 
@@ -118,10 +120,17 @@ def input_state(user=Depends(authenticate)):
 
 async def watch_source():
     previous=None
+    previous_bytes=None
+    previous_time=None
     auto_workers=set()
     while True:
-        ready=await asyncio.to_thread(read_source)
-        source_state.update(ready=bool(ready),known=ready is not None)
+        data=await asyncio.to_thread(read_source)
+        ready=None if data is None else bool(data.get("ready"))
+        now=time.monotonic()
+        count=data.get("bytesReceived") if ready else None
+        bitrate=round((count-previous_bytes)*8/(now-previous_time)/1000) if isinstance(count,int) and isinstance(previous_bytes,int) and count>=previous_bytes and previous_time is not None and now>previous_time else None
+        previous_bytes,previous_time=count,now
+        source_state.update(ready=bool(ready),known=ready is not None,bitrate_kbps=bitrate,tracks=data.get("tracks",[]) if ready else [],ready_time=data.get("readyTime") if ready else None)
         if ready is not None:
             if previous is False and ready:
                 for p in PLATFORMS:
@@ -133,7 +142,29 @@ async def watch_source():
                     except (ValueError,OSError):
                         if p not in supervisor.tasks: supervisor.states[p]={"state":"Auto-start blocked"}
             if previous is True and not ready:
-                for p in list(auto_workers): await supervisor.stop(p)
+                for p in list(supervisor.tasks): await supervisor.stop(p)
                 auto_workers.clear()
             previous=ready
         await asyncio.sleep(2)
+
+@app.get("/preview/{asset}")
+def preview(asset: str, request: Request, user=Depends(authenticate)):
+    # Fixed internal origin and single path; no arbitrary URL or path traversal.
+    if not re.fullmatch(r"[A-Za-z0-9_-]+\.(?:m3u8|mp4|m4s|ts)",asset):
+        raise HTTPException(404)
+    query=request.url.query
+    if query and not re.fullmatch(r"(?:_HLS_(?:msn|part)=\d+|_HLS_skip=(?:YES|v2))(?:&(?:_HLS_(?:msn|part)=\d+|_HLS_skip=(?:YES|v2)))*",query):
+        raise HTTPException(400)
+    try:
+        upstream=urllib.request.urlopen("http://media:8888/live/"+asset+("?" + query if query else ""),timeout=12)
+    except urllib.error.HTTPError as e:
+        raise HTTPException(e.code if e.code in (400,404,503) else 502)
+    except OSError:
+        raise HTTPException(503,"Preview unavailable")
+    def chunks():
+        with upstream:
+            while True:
+                chunk=upstream.read(65536)
+                if not chunk: break
+                yield chunk
+    return StreamingResponse(chunks(),media_type=upstream.headers.get("Content-Type","application/octet-stream"),headers={"Cache-Control":"private, no-store","X-Content-Type-Options":"nosniff"})
