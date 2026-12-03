@@ -1,4 +1,4 @@
-"""YouTube event preparation. Never starts an encoder or transitions an event live."""
+"""YouTube event preparation and explicit lifecycle controls."""
 import json
 import re
 import urllib.request
@@ -102,4 +102,53 @@ def router(authenticate,mutation):
                 api("thumbnails/set",{"videoId":video_id,"uploadType":"media"},"POST",bytes(data),mime,True)
         await asyncio.to_thread(upload)
         return {"saved":True}
+    @r.get("/api/youtube/streams")
+    def streams(user=Depends(authenticate)):
+        with LOCK:
+            result=api("liveStreams",{"part":"id,snippet,status","mine":"true","maxResults":50})
+            return {"streams":[{"id":x["id"],"title":x["snippet"]["title"],"state":x.get("status",{}).get("streamStatus")} for x in result.get("items",[])]}
     return r
+
+def route_credentials(video_id, stream_id):
+    """Bind only explicitly controlled events. Never modify visibility or auto-start."""
+    with LOCK:
+        event=owned(video_id)
+        details=event.get("contentDetails",{})
+        if event["status"]["lifeCycleStatus"] not in ("created","ready"):
+            raise HTTPException(409,"Event is not ready for preparation")
+        if details.get("enableAutoStart") is not False:
+            raise HTTPException(409,"Disable auto-start in YouTube Studio first")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}",stream_id):
+            raise HTTPException(400,"Invalid stream ID")
+        items=api("liveStreams",{"part":"snippet,cdn,status","id":stream_id}).get("items",[])
+        if len(items)!=1 or items[0]["snippet"]["channelId"]!=load()["channel"]["id"]:
+            raise HTTPException(404,"Stream not owned by connected channel")
+        stream=items[0]
+        if stream.get("status",{}).get("streamStatus")=="active":
+            raise HTTPException(409,"Ingest already active")
+        ingest=stream["cdn"]["ingestionInfo"]
+        url=ingest.get("rtmpsIngestionAddress","")
+        key=ingest.get("streamName","")
+        if url not in ("rtmps://a.rtmps.youtube.com:443/live2","rtmps://b.rtmps.youtube.com:443/live2","rtmps://a.rtmps.youtube.com/live2","rtmps://b.rtmps.youtube.com/live2") or not re.fullmatch(r"[A-Za-z0-9_./=-]{1,512}",key):
+            raise HTTPException(409,"Unsupported secure YouTube ingest")
+        if details.get("boundStreamId")!=stream_id:
+            api("liveBroadcasts/bind",{"part":PART,"id":video_id,"streamId":stream_id},"POST")
+        return {"url":url,"key":key}
+
+def transition(video_id, target):
+    with LOCK:
+        event=owned(video_id)
+        state=event["status"]["lifeCycleStatus"]
+        if target=="live":
+            if state not in ("ready","testing"):
+                raise HTTPException(409,"Broadcast not ready")
+            sid=event.get("contentDetails",{}).get("boundStreamId")
+            streams=api("liveStreams",{"part":"status","id":sid}).get("items",[]) if sid else []
+            if not streams or streams[0]["status"]["streamStatus"]!="active":
+                raise HTTPException(409,"YouTube has not received the ingest yet")
+        elif target=="complete":
+            if state not in ("live","testing"):
+                raise HTTPException(409,"Broadcast is not live or testing")
+        else:
+            raise HTTPException(400,"Unsupported transition")
+        return summary(api("liveBroadcasts/transition",{"part":PART,"id":video_id,"broadcastStatus":target},"POST"))
