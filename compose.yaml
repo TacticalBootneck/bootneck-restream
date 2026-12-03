@@ -3,8 +3,7 @@ services:
     image: bluenviron/mediamtx:1.12.3
     restart: unless-stopped
     environment:
-      MTX_AUTHINTERNALUSERS_0_USER: ${INGEST_USER:-obs}
-      MTX_AUTHINTERNALUSERS_0_PASS: ${INGEST_PASSWORD:?Set ingest password}
+      MTX_AUTHINTERNALUSERS: '[{"user":"${INGEST_USER:-obs}","pass":"${INGEST_PASSWORD:?Set ingest password}","permissions":[{"action":"publish","path":"live"}]},{"user":"any","permissions":[{"action":"read","path":"live"},{"action":"api"}]}]'
     volumes:
       - ./mediamtx.yml:/mediamtx.yml:ro
     ports:
