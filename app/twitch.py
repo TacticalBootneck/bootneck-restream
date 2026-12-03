@@ -11,6 +11,7 @@ CONFIG=Path("/run/secrets/twitch-oauth.env")
 TOKEN=Path("/data/twitch-oauth.enc")
 CALLBACK="https://stream.bootneckhosting.com/auth/twitch/callback"
 SCOPE="user:read:chat"
+WRITE_SCOPES={"user:write:chat","channel:manage:broadcast"}
 LOCK=threading.RLock()
 pending={}
 messages={}
@@ -24,7 +25,7 @@ def config():
     except (OSError,ValueError,KeyError):
         raise HTTPException(503,"Twitch configuration unavailable")
 
-def req(url, body=None, token=None, client=None, form=False):
+def req(url, body=None, token=None, client=None, form=False, method=None):
     headers={"Accept":"application/json"}
     if token: headers["Authorization"]="Bearer "+token
     if client: headers["Client-Id"]=client
@@ -32,7 +33,7 @@ def req(url, body=None, token=None, client=None, form=False):
         headers["Content-Type"]="application/x-www-form-urlencoded" if form else "application/json"
         body=(urllib.parse.urlencode(body) if form else json.dumps(body)).encode()
     try:
-        with urllib.request.urlopen(urllib.request.Request(url,data=body,headers=headers),timeout=8) as r:
+        with urllib.request.urlopen(urllib.request.Request(url,data=body,headers=headers,method=method),timeout=8) as r:
             raw=r.read()
             return json.loads(raw) if raw else {}
     except urllib.error.HTTPError as e:
@@ -151,7 +152,7 @@ def router(authenticate,mutation):
         state=secrets.token_urlsafe(32)
         with LOCK:
             pending.clear(); pending[state]=time.monotonic()+600
-        return {"url":"https://id.twitch.tv/oauth2/authorize?"+urllib.parse.urlencode({"client_id":cid,"redirect_uri":CALLBACK,"response_type":"code","scope":SCOPE,"state":state,"force_verify":"true"})}
+        return {"url":"https://id.twitch.tv/oauth2/authorize?"+urllib.parse.urlencode({"client_id":cid,"redirect_uri":CALLBACK,"response_type":"code","scope":" ".join([SCOPE,*sorted(WRITE_SCOPES)]),"state":state,"force_verify":"true"})}
     @r.get("/auth/twitch/callback")
     def callback(request:Request,user=Depends(authenticate)):
         global generation
@@ -163,14 +164,14 @@ def router(authenticate,mutation):
             v=req("https://id.twitch.tv/oauth2/validate",token=d["access_token"])
             if SCOPE not in v.get("scopes",[]) or v.get("client_id")!=config()[0] or not v.get("user_id"):
                 raise HTTPException(400,"Invalid Twitch authorization")
-            d.update(user_id=v["user_id"],login=v["login"],expires_at=time.time()+d["expires_in"])
+            d.update(scope=v["scopes"],user_id=v["user_id"],login=v["login"],expires_at=time.time()+d["expires_in"])
             save(d); generation+=1; messages.clear()
         return RedirectResponse("/#settings",status_code=303,headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer"})
     @r.get("/api/twitch/account")
     def account(user=Depends(authenticate)):
         with LOCK:
             d=load()
-            return {"connected":bool(d),"login":d.get("login"),"status":status}
+            return {"connected":bool(d),"login":d.get("login"),"status":status,"write_enabled":WRITE_SCOPES.issubset(d.get("scope",[]))}
     @r.post("/api/twitch/disconnect",dependencies=[Depends(mutation)])
     def disconnect():
         global generation,status
