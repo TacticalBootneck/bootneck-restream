@@ -5,3 +5,6 @@ Credentials are environment-only in this prototype; process arguments can expose
 
 ## Revised quality and domain
 Production hostname: stream.bootneckhosting.com. YouTube target 1440p60 HEVC 24 Mbps (H.264 34 Mbps recommended), Twitch direct Enhanced Broadcasting 1440p60 HEVC up to 9 Mbps; conventional Twitch relay remains 1080p fallback. Kick max 1080p60 H.264 8 Mbps. Separate source encodes permit independent bitrates; passthrough cannot change bitrate. Verify HEVC end-to-end transport support before enabling; H.264 is the tested-design fallback, not yet integration-tested. No server-side encoding by default. DNS and TLS deployment pending.
+
+## Single-ingest revision
+Supersedes all dual-feed and direct-Twitch proposals. One /live input. YouTube packet copy, opt-in single CPU H.264 worker for Twitch or Kick (not both until shared encoding implemented). TEB remains research only. Actual source validation, HEVC transport, real-world benchmarks and live API integrations pending. UI demo uses simulated data only; no external calls. Do not deploy publicly.
