@@ -80,7 +80,7 @@ def status(user=Depends(authenticate)):
 async def start(platform: str, selection: Selection):
     try:
         if platform not in PLATFORMS: raise ValueError('Unknown platform')
-        if platform == 'youtube' and managed_event: raise ValueError('Managed event selected; use Broadcasts controls')
+        if managed_destinations is not None: raise ValueError('Managed session selected; use Broadcasts controls')
         await supervisor.start(platform, selection.quality, selection.bitrate, connections.get(platform))
     except ValueError as exc:
         raise HTTPException(400, str(exc))
@@ -172,7 +172,7 @@ async def watch_source():
             if previous is True and not ready:
                 for p in list(supervisor.tasks): await supervisor.stop(p)
                 auto_workers.clear()
-                if managed_event is None: reset_managed_destinations()
+                if managed_event is None and managed_destinations is not None: reset_managed_destinations()
             previous=ready
         await asyncio.sleep(2)
 
@@ -236,18 +236,19 @@ async def prepare_managed(item:ManagedSelection):
         if managed_event or managed_destinations is not None or source_state["ready"] or not source_state["known"] or "youtube" in supervisor.tasks:
             raise HTTPException(409,"Stop OBS and clear existing managed selection first")
         destinations=item.destinations if item.destinations is not None else ["youtube"]
-        if not destinations or "youtube" not in destinations or any(p not in ("youtube","twitch") for p in destinations):
-            raise HTTPException(400,"Select YouTube or YouTube and Twitch")
+        if not destinations or any(p not in ("youtube","twitch") for p in destinations):
+            raise HTTPException(400,"Select YouTube, Twitch or both")
         if any(p in supervisor.tasks for p in PLATFORMS):
             raise HTTPException(409,"Stop existing destination workers first")
         if "twitch" in destinations and not connections.get("twitch")["key"]:
             raise HTTPException(409,"Configure Twitch stream key first")
-        managed_event=item.video_id
+        managed_event=item.video_id if "youtube" in destinations else None
         managed_destinations=destinations
         try:
-            stream_id=item.stream_id or await asyncio.to_thread(automatic_stream,item.video_id,connections.get("youtube")["key"])
-            credentials=await asyncio.to_thread(route_credentials,item.video_id,stream_id)
-            await supervisor.start("youtube","1440p",6000,credentials)
+            if "youtube" in destinations:
+                stream_id=item.stream_id or await asyncio.to_thread(automatic_stream,item.video_id,connections.get("youtube")["key"])
+                credentials=await asyncio.to_thread(route_credentials,item.video_id,stream_id)
+                await supervisor.start("youtube","1440p",6000,credentials)
         except BaseException:
             managed_event=None
             managed_destinations=None
@@ -257,9 +258,16 @@ async def prepare_managed(item:ManagedSelection):
 @app.post("/api/youtube/managed/live",dependencies=[Depends(mutation)])
 async def managed_live():
     async with managed_lock:
-        if not managed_event or not source_state["ready"] or "youtube" not in supervisor.tasks:
+        if not managed_destinations or not source_state["ready"]:
             raise HTTPException(409,"Prepare event and start OBS first")
-        result=await asyncio.to_thread(transition,managed_event,"live")
+        result={"state":"Twitch-only session"}
+        if managed_event:
+            if "youtube" not in supervisor.tasks: raise HTTPException(409,"YouTube worker stopped; clear and prepare again")
+            def activate():
+                with LOCK:
+                    event=summary(owned(managed_event))
+                    return event if event["state"]=="live" else transition(managed_event,"live")
+            result=await asyncio.to_thread(activate)
         if managed_destinations and "twitch" in managed_destinations and "twitch" not in supervisor.tasks:
             try:
                 cfg=connections.get("twitch")
@@ -273,8 +281,14 @@ async def managed_live():
 async def managed_end():
     global managed_event, managed_destinations
     async with managed_lock:
-        if not managed_event: raise HTTPException(409,"No managed event")
-        result=await asyncio.to_thread(transition,managed_event,"complete")
+        if not managed_destinations: raise HTTPException(409,"No managed session")
+        result={"state":"Ended"}
+        if managed_event:
+            def finish():
+                with LOCK:
+                    event=summary(owned(managed_event))
+                    return event if event["state"]=="complete" else transition(managed_event,"complete")
+            result=await asyncio.to_thread(finish)
         await supervisor.stop("youtube")
         if managed_destinations and "twitch" in managed_destinations: await supervisor.stop("twitch")
         managed_event=None
@@ -283,7 +297,7 @@ async def managed_end():
 
 @app.post("/api/youtube/managed/clear",dependencies=[Depends(mutation)])
 async def managed_clear():
-    global managed_event
+    global managed_event, managed_destinations
     async with managed_lock:
         if source_state["ready"] or not source_state["known"]:
             raise HTTPException(409,"Stop OBS first")
@@ -295,6 +309,8 @@ async def managed_clear():
                 raise HTTPException(409,"End the broadcast in Studio or use End broadcast")
             await supervisor.stop("youtube")
             managed_event=None
+        for p in ("youtube","twitch"):
+            if p in (managed_destinations or []): await supervisor.stop(p)
         managed_destinations=None
         return {"cleared":True}
 
