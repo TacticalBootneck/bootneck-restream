@@ -42,6 +42,9 @@ def mutation(request: Request, user=Depends(authenticate)):
     if request.headers.get("x-bootneck-action") != "1":
         raise HTTPException(403, "Missing action header")
 
+from .youtube import router as youtube_router
+app.include_router(youtube_router(authenticate, mutation))
+
 class Selection(BaseModel):
     quality: str = "1440p"
     bitrate: int = 6000
