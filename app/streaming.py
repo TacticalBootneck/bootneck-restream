@@ -20,8 +20,8 @@ def command(platform: str, quality: str, url: str, key: str, bitrate: int = 6000
         raise ValueError("Invalid output bitrate")
     encoding = ["-c", "copy"] if platform == "youtube" else ["-vf", "scale=1920:1080", "-r", "60", "-c:v", "libx264", "-preset", "veryfast", "-threads", "4", "-pix_fmt", "yuv420p", "-b:v", f"{bitrate}k", "-maxrate", f"{bitrate}k", "-bufsize", f"{bitrate*2}k", "-g", "120", "-c:a", "aac", "-b:a", "160k"]
     return ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
-            "-rtsp_transport", "tcp", "-rw_timeout", "10000000",
-            "-i", "rtsp://media:8554/live", "-map", "0:v:0", "-map", "0:a:0",
+            "-rw_timeout", "10000000",
+            "-i", "rtmp://media:1935/live", "-map", "0:v:0", "-map", "0:a:0",
             *encoding, "-f", "flv", "-rw_timeout", "10000000",
             url.rstrip("/") + "/" + key]
 
