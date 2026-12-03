@@ -48,9 +48,10 @@ def mutation(request: Request, user=Depends(authenticate)):
 
 from .youtube import router as youtube_router
 app.include_router(youtube_router(authenticate, mutation))
-from .broadcasts import router as broadcast_router, route_credentials, transition, owned, summary
+from .broadcasts import router as broadcast_router, route_credentials, transition, owned, summary, automatic_stream
 from .youtube import LOCK
 managed_event = None
+managed_destinations = None
 managed_lock = asyncio.Lock()
 app.include_router(broadcast_router(authenticate, mutation))
 from .livechat import router as chat_router, chat as chat_reader
@@ -59,6 +60,8 @@ from fastapi.responses import JSONResponse
 app.include_router(chat_router(authenticate))
 from . import twitch
 app.include_router(twitch.router(authenticate, mutation))
+from . import platform_actions
+app.include_router(platform_actions.router(authenticate, mutation))
 
 class Selection(BaseModel):
     quality: str = "1440p"
@@ -137,6 +140,10 @@ def read_source():
 def input_state(user=Depends(authenticate)):
     return source_state
 
+def reset_managed_destinations():
+    global managed_destinations
+    managed_destinations=None
+
 async def watch_source():
     previous=None
     previous_bytes=None
@@ -154,6 +161,7 @@ async def watch_source():
             if previous is False and ready:
                 for p in PLATFORMS:
                     try:
+                        if managed_destinations is not None: continue
                         if p == 'youtube' and managed_event: continue
                         cfg=connections.get(p)
                         if cfg["auto"] and cfg["key"]:
@@ -164,6 +172,7 @@ async def watch_source():
             if previous is True and not ready:
                 for p in list(supervisor.tasks): await supervisor.stop(p)
                 auto_workers.clear()
+                if managed_event is None: reset_managed_destinations()
             previous=ready
         await asyncio.sleep(2)
 
@@ -204,7 +213,7 @@ def public_about():
 
 @app.get("/privacy",response_class=HTMLResponse)
 def public_privacy():
-    return public_page("Privacy policy","""<p>Effective 3 December 2026. Bootneck Restream is a private streaming application operated by Bootneck. Contact: <a href="mailto:info@bootneckinc.com">info@bootneckinc.com</a>.</p><h2>Google and YouTube data</h2><p>When the administrator connects YouTube, the application requests YouTube account management permission through Google OAuth. It currently retrieves the authorised channel name and ID and stores these alongside OAuth access and refresh tokens. Tokens and channel details are stored encrypted on the self-hosted OVH server. The OAuth client credentials are stored separately with restricted file access. Google account passwords are not collected.</p><p>The application uses this information to establish and maintain the authorised YouTube connection. The application also retrieves upcoming broadcast details and video tags, creates scheduled broadcasts and updates metadata and thumbnails at the administrator's request. These details are displayed in the private dashboard; they are not persistently cached locally. When the private chat page is open, the application retrieves live YouTube chat messages, author names, channel identifiers, membership and moderator indicators, and paid message amounts. Twitch account linking uses read-only chat permission and encrypted OAuth token storage; Twitch messages, author names, badges and Bits amounts are retrieved using EventSub. Up to 200 recent messages per platform are held in temporary memory, not written to disk, and cleared on detected broadcast end or account change.</p><h2>Sharing and security</h2><p>Google user data is not sold or used for advertising. OAuth credentials are sent to Google to authenticate API requests; the connected channel details are shown to the authenticated administrator. OVH provides hosting infrastructure. The application also sends the operator's selected video and audio feed to configured streaming platforms using saved stream keys. Access is restricted to the administrator and holders of a revocable read-only chat dock link for chat data only. Server infrastructure may retain operational logs.</p><h2>Retention and deletion</h2><p>OAuth data is retained while the account remains linked. Use Disconnect account in the dashboard to revoke access and remove the stored OAuth data, or revoke access through <a href="https://myaccount.google.com/permissions">Google account permissions</a>. If you revoke access through Google directly, contact the operator to remove the local stored copy. For deletion requests or privacy questions email <a href="mailto:info@bootneckinc.com">info@bootneckinc.com</a>.</p><p>Use of Google API data is subject to the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including applicable Limited Use requirements. See also <a href="https://policies.google.com/privacy">Google's privacy policy</a>.</p>""")
+    return public_page("Privacy policy","""<p>Effective 3 December 2026. Bootneck Restream is a private streaming application operated by Bootneck. Contact: <a href="mailto:info@bootneckinc.com">info@bootneckinc.com</a>.</p><h2>Google and YouTube data</h2><p>When the administrator connects YouTube, the application requests YouTube account management permission through Google OAuth. It currently retrieves the authorised channel name and ID and stores these alongside OAuth access and refresh tokens. Tokens and channel details are stored encrypted on the self-hosted OVH server. The OAuth client credentials are stored separately with restricted file access. Google account passwords are not collected.</p><p>The application uses this information to establish and maintain the authorised YouTube connection. The application also retrieves upcoming broadcast details and video tags, creates scheduled broadcasts and updates metadata and thumbnails at the administrator's request. These details are displayed in the private dashboard; they are not persistently cached locally. The operator may explicitly send chat messages and update Twitch channel metadata. When the private chat page is open, the application retrieves live YouTube chat messages, author names, channel identifiers, membership and moderator indicators, and paid message amounts. Twitch account linking uses chat and optional channel management permissions and encrypted OAuth token storage; Twitch messages, author names, badges and Bits amounts are retrieved using EventSub. Up to 200 recent messages per platform are held in temporary memory, not written to disk, and cleared on detected broadcast end or account change.</p><h2>Sharing and security</h2><p>Google user data is not sold or used for advertising. OAuth credentials are sent to Google to authenticate API requests; the connected channel details are shown to the authenticated administrator. OVH provides hosting infrastructure. The application also sends the operator's selected video and audio feed to configured streaming platforms using saved stream keys. Access is restricted to the administrator and holders of separately revocable chat dock links for reading or explicitly sending chat messages only. Server infrastructure may retain operational logs.</p><h2>Retention and deletion</h2><p>OAuth data is retained while the account remains linked. Use Disconnect account in the dashboard to revoke access and remove the stored OAuth data, or revoke access through <a href="https://myaccount.google.com/permissions">Google account permissions</a>. If you revoke access through Google directly, contact the operator to remove the local stored copy. For deletion requests or privacy questions email <a href="mailto:info@bootneckinc.com">info@bootneckinc.com</a>.</p><p>Use of Google API data is subject to the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including applicable Limited Use requirements. See also <a href="https://policies.google.com/privacy">Google's privacy policy</a>.</p>""")
 
 @app.get("/terms",response_class=HTMLResponse)
 def public_terms():
@@ -213,24 +222,35 @@ def public_terms():
 
 class ManagedSelection(BaseModel):
     video_id: str
-    stream_id: str
+    stream_id: str = ""
+    destinations: list[str] | None = None
 
 @app.get("/api/youtube/managed")
 def managed_status(user=Depends(authenticate)):
-    return {"video_id":managed_event, "worker":supervisor.states.get("youtube",{}).get("state","stopped")}
+    return {"video_id":managed_event,"destinations":managed_destinations, "worker":supervisor.states.get("youtube",{}).get("state","stopped")}
 
 @app.post("/api/youtube/managed/prepare",dependencies=[Depends(mutation)])
 async def prepare_managed(item:ManagedSelection):
-    global managed_event
+    global managed_event, managed_destinations
     async with managed_lock:
-        if managed_event or source_state["ready"] or not source_state["known"] or "youtube" in supervisor.tasks:
+        if managed_event or managed_destinations is not None or source_state["ready"] or not source_state["known"] or "youtube" in supervisor.tasks:
             raise HTTPException(409,"Stop OBS and clear existing managed selection first")
+        destinations=item.destinations if item.destinations is not None else ["youtube"]
+        if not destinations or "youtube" not in destinations or any(p not in ("youtube","twitch") for p in destinations):
+            raise HTTPException(400,"Select YouTube or YouTube and Twitch")
+        if any(p in supervisor.tasks for p in PLATFORMS):
+            raise HTTPException(409,"Stop existing destination workers first")
+        if "twitch" in destinations and not connections.get("twitch")["key"]:
+            raise HTTPException(409,"Configure Twitch stream key first")
         managed_event=item.video_id
+        managed_destinations=destinations
         try:
-            credentials=await asyncio.to_thread(route_credentials,item.video_id,item.stream_id)
+            stream_id=item.stream_id or await asyncio.to_thread(automatic_stream,item.video_id,connections.get("youtube")["key"])
+            credentials=await asyncio.to_thread(route_credentials,item.video_id,stream_id)
             await supervisor.start("youtube","1440p",6000,credentials)
         except BaseException:
             managed_event=None
+            managed_destinations=None
             raise
         return {"prepared":True,"video_id":managed_event}
 
@@ -239,16 +259,26 @@ async def managed_live():
     async with managed_lock:
         if not managed_event or not source_state["ready"] or "youtube" not in supervisor.tasks:
             raise HTTPException(409,"Prepare event and start OBS first")
-        return await asyncio.to_thread(transition,managed_event,"live")
+        result=await asyncio.to_thread(transition,managed_event,"live")
+        if managed_destinations and "twitch" in managed_destinations and "twitch" not in supervisor.tasks:
+            try:
+                cfg=connections.get("twitch")
+                await supervisor.start("twitch","1080p",cfg["bitrate"],cfg)
+                result["twitch"]="Worker started"
+            except (ValueError,OSError) as exc:
+                result["twitch"]="Not started: "+str(exc)
+        return result
 
 @app.post("/api/youtube/managed/end",dependencies=[Depends(mutation)])
 async def managed_end():
-    global managed_event
+    global managed_event, managed_destinations
     async with managed_lock:
         if not managed_event: raise HTTPException(409,"No managed event")
         result=await asyncio.to_thread(transition,managed_event,"complete")
         await supervisor.stop("youtube")
+        if managed_destinations and "twitch" in managed_destinations: await supervisor.stop("twitch")
         managed_event=None
+        # Retain auto-start suppression until OBS stops or operator clears.
         return result
 
 @app.post("/api/youtube/managed/clear",dependencies=[Depends(mutation)])
@@ -265,6 +295,7 @@ async def managed_clear():
                 raise HTTPException(409,"End the broadcast in Studio or use End broadcast")
             await supervisor.stop("youtube")
             managed_event=None
+        managed_destinations=None
         return {"cleared":True}
 
 
