@@ -1,0 +1,28 @@
+services:
+  media:
+    image: bluenviron/mediamtx:1.12.3
+    restart: unless-stopped
+    environment:
+      MTX_AUTHINTERNALUSERS_0_USER: ${INGEST_USER:-obs}
+      MTX_AUTHINTERNALUSERS_0_PASS: ${INGEST_PASSWORD:?Set ingest password}
+    volumes:
+      - ./mediamtx.yml:/mediamtx.yml:ro
+    ports:
+      - "127.0.0.1:1935:1935"
+    cpus: 0.5
+    mem_limit: 256m
+  dashboard:
+    build: .
+    restart: unless-stopped
+    init: true
+    env_file: .env
+    ports:
+      - "127.0.0.1:8090:8090"
+    depends_on:
+      - media
+    cpus: 1.5
+    mem_limit: 1536m
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
