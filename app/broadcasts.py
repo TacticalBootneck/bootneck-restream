@@ -129,11 +129,12 @@ def route_credentials(video_id, stream_id):
         ingest=stream["cdn"]["ingestionInfo"]
         url=ingest.get("rtmpsIngestionAddress","")
         key=ingest.get("streamName","")
-        if url not in ("rtmps://a.rtmps.youtube.com:443/live2","rtmps://b.rtmps.youtube.com:443/live2","rtmps://a.rtmps.youtube.com/live2","rtmps://b.rtmps.youtube.com/live2") or not re.fullmatch(r"[A-Za-z0-9_./=-]{1,512}",key):
+        parsed=urllib.parse.urlsplit(url)
+        if parsed.scheme!="rtmps" or parsed.hostname not in ("a.rtmps.youtube.com","b.rtmps.youtube.com","x.rtmps.youtube.com") or parsed.port not in (None,443) or parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path.rstrip("/")!="/live2" or not re.fullmatch(r"[A-Za-z0-9_./=-]{1,512}",key):
             raise HTTPException(409,"Unsupported secure YouTube ingest")
         if details.get("boundStreamId")!=stream_id:
             api("liveBroadcasts/bind",{"part":PART,"id":video_id,"streamId":stream_id},"POST")
-        return {"url":url,"key":key}
+        return {"url":"rtmps://"+parsed.hostname+":443/live2","key":key}
 
 def transition(video_id, target):
     with LOCK:
