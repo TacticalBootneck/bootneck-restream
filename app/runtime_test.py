@@ -86,4 +86,19 @@ class Runtime(unittest.IsolatedAsyncioTestCase):
         with patch.object(broadcasts,"api",return_value={"items":[other]}):
             with self.assertRaises(HTTPException):broadcasts.verify_competitors("abcdefghijk","test-stream")
 
+class AudienceTests(unittest.TestCase):
+    def test_missing_count_is_not_zero(self):
+        from .viewer_stats import count
+        self.assertIsNone(count(None))
+        self.assertEqual(count("0"),0)
+        self.assertEqual(count("42"),42)
+    def test_youtube_counts(self):
+        from . import viewer_stats as v
+        event={"id":"abcdefghijk","snippet":{"channelId":"channel"},"status":{"lifeCycleStatus":"live"}}
+        video={"snippet":{"channelId":"channel"},"statistics":{"viewCount":"123"},"liveStreamingDetails":{"concurrentViewers":"7"}}
+        with patch.object(v.youtube,"load",return_value={"channel":{"id":"channel"}}),patch.object(v,"api",side_effect=[{"items":[event]},{"items":[video]}]):
+            result=v.youtube_stats("abcdefghijk")
+        self.assertEqual(result["viewers"],7)
+        self.assertEqual(result["views"],123)
+
 if __name__=="__main__":unittest.main(verbosity=2)
