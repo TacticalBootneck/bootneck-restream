@@ -25,6 +25,7 @@ async def lifespan(app):
     task = asyncio.create_task(watch_source())
     twitch_task = asyncio.create_task(twitch.worker())
     youtube_chat_task = asyncio.create_task(chat_reader.worker())
+    audience_task = asyncio.create_task(viewer_stats.worker(chat_reader,lambda:managed_event))
     telemetry_task = asyncio.create_task(monitor.worker(lambda:dict(source_state),managed_status,lambda:dict(supervisor.states)))
     try:
         yield
@@ -33,7 +34,8 @@ async def lifespan(app):
         twitch_task.cancel()
         youtube_chat_task.cancel()
         telemetry_task.cancel()
-        await asyncio.gather(task, twitch_task, youtube_chat_task, telemetry_task, return_exceptions=True)
+        audience_task.cancel()
+        await asyncio.gather(task, twitch_task, youtube_chat_task, telemetry_task, audience_task, return_exceptions=True)
         await supervisor.close()
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -110,6 +112,7 @@ from . import platform_actions
 app.include_router(platform_actions.router(authenticate, mutation))
 from . import profiles
 from .telemetry import monitor
+from .viewer_stats import viewer_stats
 app.include_router(profiles.router(authenticate,mutation))
 
 @app.get('/api/telemetry')
