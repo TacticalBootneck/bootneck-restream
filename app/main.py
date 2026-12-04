@@ -21,6 +21,7 @@ security = HTTPBasic()
 async def lifespan(app):
     if len(os.getenv("ADMIN_PASSWORD", "")) < 16:
         raise RuntimeError("ADMIN_PASSWORD must contain at least 16 characters")
+    restore_managed()
     task = asyncio.create_task(watch_source())
     twitch_task = asyncio.create_task(twitch.worker())
     youtube_chat_task = asyncio.create_task(chat_reader.worker())
@@ -48,10 +49,48 @@ def mutation(request: Request, user=Depends(authenticate)):
 
 from .youtube import router as youtube_router
 app.include_router(youtube_router(authenticate, mutation))
-from .broadcasts import router as broadcast_router, route_credentials, transition, owned, summary, automatic_stream
+from .broadcasts import router as broadcast_router, route_credentials, transition, owned, summary, automatic_stream, verify_route
 from .youtube import LOCK
 managed_event = None
 managed_destinations = None
+managed_stream_id = None
+managed_details = None
+managed_error = None
+managed_file = Path("/data/managed-session.json")
+
+def persist_managed():
+    import tempfile
+    if managed_destinations is None:
+        managed_file.unlink(missing_ok=True)
+        return
+    fd,name=tempfile.mkstemp(dir=managed_file.parent)
+    try:
+        with os.fdopen(fd,"w") as out:
+            json.dump({"video_id":managed_event,"destinations":managed_destinations,"stream_id":managed_stream_id,"details":managed_details},out)
+        os.replace(name,managed_file)
+    finally:
+        if os.path.exists(name): os.unlink(name)
+
+def restore_managed():
+    global managed_event,managed_destinations,managed_stream_id,managed_details,managed_error
+    if not managed_file.exists(): return
+    # Fail closed after restart; require clear/reprepare instead of automatically publishing.
+    managed_destinations=[]
+    managed_error="Previous managed session interrupted. Stop OBS, clear session and prepare the intended event again."
+    try:
+        data=json.loads(managed_file.read_text())
+        managed_event=data.get("video_id")
+        managed_destinations=data.get("destinations") or []
+        managed_stream_id=data.get("stream_id")
+        managed_details=data.get("details")
+    except (OSError,ValueError,TypeError):
+        pass
+
+def clear_managed_state():
+    global managed_event,managed_destinations,managed_stream_id,managed_details,managed_error
+    managed_event=managed_destinations=managed_stream_id=managed_details=managed_error=None
+    persist_managed()
+
 managed_lock = asyncio.Lock()
 app.include_router(broadcast_router(authenticate, mutation))
 from .livechat import router as chat_router, chat as chat_reader
@@ -81,6 +120,7 @@ async def start(platform: str, selection: Selection):
     try:
         if platform not in PLATFORMS: raise ValueError('Unknown platform')
         if managed_destinations is not None: raise ValueError('Managed session selected; use Broadcasts controls')
+        if platform=='youtube': raise ValueError('Select and prepare the exact YouTube broadcast in Broadcasts')
         await supervisor.start(platform, selection.quality, selection.bitrate, connections.get(platform))
     except ValueError as exc:
         raise HTTPException(400, str(exc))
@@ -145,6 +185,7 @@ def reset_managed_destinations():
     managed_destinations=None
 
 async def watch_source():
+    global managed_error, managed_details
     previous=None
     previous_bytes=None
     previous_time=None
@@ -159,10 +200,21 @@ async def watch_source():
         source_state.update(ready=bool(ready),known=ready is not None,bitrate_kbps=bitrate,tracks=data.get("tracks",[]) if ready else [],ready_time=data.get("readyTime") if ready else None)
         if ready is not None:
             if previous is False and ready:
+                if managed_destinations is not None and managed_event and not managed_error:
+                    async with managed_lock:
+                        try:
+                            credentials=await asyncio.to_thread(route_credentials,managed_event,managed_stream_id)
+                            managed_details=credentials["event"]
+                            await supervisor.start("youtube","1440p",6000,credentials)
+                            persist_managed()
+                        except Exception as exc:
+                            managed_error=str(exc.detail) if isinstance(exc,HTTPException) else "YouTube preparation failed; clear and retry"
+                            await supervisor.stop("youtube")
+                            persist_managed()
                 for p in PLATFORMS:
                     try:
                         if managed_destinations is not None: continue
-                        if p == 'youtube' and managed_event: continue
+                        if p == 'youtube': continue
                         cfg=connections.get(p)
                         if cfg["auto"] and cfg["key"]:
                             await supervisor.start(p,"1440p" if p=="youtube" else "1080p",cfg["bitrate"],cfg)
@@ -172,7 +224,7 @@ async def watch_source():
             if previous is True and not ready:
                 for p in list(supervisor.tasks): await supervisor.stop(p)
                 auto_workers.clear()
-                if managed_event is None and managed_destinations is not None: reset_managed_destinations()
+                if managed_event is None and managed_destinations is not None and managed_error is None: clear_managed_state()
             previous=ready
         await asyncio.sleep(2)
 
@@ -227,11 +279,11 @@ class ManagedSelection(BaseModel):
 
 @app.get("/api/youtube/managed")
 def managed_status(user=Depends(authenticate)):
-    return {"video_id":managed_event,"destinations":managed_destinations, "worker":supervisor.states.get("youtube",{}).get("state","stopped")}
+    return {"video_id":managed_event,"destinations":managed_destinations,"event":managed_details,"error":managed_error,"worker":supervisor.states.get("youtube",{}).get("state","stopped")}
 
 @app.post("/api/youtube/managed/prepare",dependencies=[Depends(mutation)])
 async def prepare_managed(item:ManagedSelection):
-    global managed_event, managed_destinations
+    global managed_event, managed_destinations, managed_stream_id, managed_details, managed_error
     async with managed_lock:
         if managed_event or managed_destinations is not None or source_state["ready"] or not source_state["known"] or "youtube" in supervisor.tasks:
             raise HTTPException(409,"Stop OBS and clear existing managed selection first")
@@ -244,16 +296,21 @@ async def prepare_managed(item:ManagedSelection):
             raise HTTPException(409,"Configure Twitch stream key first")
         managed_event=item.video_id if "youtube" in destinations else None
         managed_destinations=destinations
+        managed_error=None
+        persist_managed()
         try:
             if "youtube" in destinations:
                 stream_id=item.stream_id or await asyncio.to_thread(automatic_stream,item.video_id,connections.get("youtube")["key"])
                 credentials=await asyncio.to_thread(route_credentials,item.video_id,stream_id)
-                await supervisor.start("youtube","1440p",6000,credentials)
+                managed_stream_id=credentials["stream_id"]
+                managed_details=credentials["event"]
+                persist_managed()
+                # Do not start the encoder until OBS arrives and binding is revalidated.
         except BaseException:
-            managed_event=None
-            managed_destinations=None
+            managed_error="Preparation failed. Stop OBS and clear session before retrying."
+            persist_managed()
             raise
-        return {"prepared":True,"video_id":managed_event}
+        return {"prepared":True,"video_id":managed_event,"event":managed_details}
 
 @app.post("/api/youtube/managed/live",dependencies=[Depends(mutation)])
 async def managed_live():
@@ -262,10 +319,10 @@ async def managed_live():
             raise HTTPException(409,"Prepare event and start OBS first")
         result={"state":"Twitch-only session"}
         if managed_event:
-            if "youtube" not in supervisor.tasks: raise HTTPException(409,"YouTube worker stopped; clear and prepare again")
+            if managed_error or "youtube" not in supervisor.tasks: raise HTTPException(409,managed_error or "Waiting for verified YouTube ingest; check status")
             def activate():
                 with LOCK:
-                    event=summary(owned(managed_event))
+                    event=verify_route(managed_event,managed_stream_id,allow_live=True)
                     return event if event["state"]=="live" else transition(managed_event,"live")
             result=await asyncio.to_thread(activate)
         if managed_destinations and "twitch" in managed_destinations and "twitch" not in supervisor.tasks:
@@ -279,7 +336,7 @@ async def managed_live():
 
 @app.post("/api/youtube/managed/end",dependencies=[Depends(mutation)])
 async def managed_end():
-    global managed_event, managed_destinations
+    global managed_event, managed_destinations, managed_stream_id, managed_details, managed_error
     async with managed_lock:
         if not managed_destinations: raise HTTPException(409,"No managed session")
         result={"state":"Ended"}
@@ -292,6 +349,9 @@ async def managed_end():
         await supervisor.stop("youtube")
         if managed_destinations and "twitch" in managed_destinations: await supervisor.stop("twitch")
         managed_event=None
+        managed_details=None
+        managed_stream_id=None
+        persist_managed()
         # Retain auto-start suppression until OBS stops or operator clears.
         return result
 
@@ -303,7 +363,11 @@ async def managed_clear():
             raise HTTPException(409,"Stop OBS first")
         if managed_event:
             def check():
-                with LOCK: return summary(owned(managed_event))
+                with LOCK:
+                    try: return summary(owned(managed_event))
+                    except HTTPException as exc:
+                        if exc.status_code==404: return {"state":"missing"}
+                        raise
             item=await asyncio.to_thread(check)
             if item["state"] in ("live","testing","liveStarting","testStarting"):
                 raise HTTPException(409,"End the broadcast in Studio or use End broadcast")
@@ -311,7 +375,7 @@ async def managed_clear():
             managed_event=None
         for p in ("youtube","twitch"):
             if p in (managed_destinations or []): await supervisor.stop(p)
-        managed_destinations=None
+        clear_managed_state()
         return {"cleared":True}
 
 
