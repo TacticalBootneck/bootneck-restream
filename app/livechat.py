@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from .broadcasts import api
 from .youtube import LOCK, load, access_token
 from . import twitch, yt_wire_pb2 as wire
+from .viewer_stats import viewer_stats
 
 def timestamp(m):
     try: return datetime.fromisoformat(m.get("time","").replace("Z","+00:00")).timestamp()
@@ -25,7 +26,7 @@ class Chat:
     def read(self):
         self.last_view=time.monotonic()
         tw_status,tw_messages=twitch.snapshot()
-        return {"youtube":self.status,"twitch":tw_status,"messages":sorted(list(self.messages.values())+tw_messages,key=timestamp)[-400:]}
+        return {"youtube":self.status,"twitch":tw_status,"audience":viewer_stats.snapshot(),"messages":sorted(list(self.messages.values())+tw_messages,key=timestamp)[-400:]}
     def apply(self, items):
         for item in items:
             s=item.get("snippet",{}); a=item.get("authorDetails",{}); kind=s.get("type")
