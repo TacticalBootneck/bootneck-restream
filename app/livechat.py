@@ -23,10 +23,23 @@ class Chat:
         self.page=None
         self.messages={}
         self.status="Waiting for a live YouTube broadcast"
+        self.last_success=None
+        self.reconnecting_since=None
+    def display_status(self):
+        if self.reconnecting_since is not None and self.last_success is not None and time.monotonic()-self.reconnecting_since<20:
+            return "Connected · renewing chat connection"
+        return self.status
+    def healthy(self,mode):
+        self.last_success=time.monotonic()
+        self.reconnecting_since=None
+        self.status="Connected · "+mode
+    def connecting(self):
+        if self.reconnecting_since is None: self.reconnecting_since=time.monotonic()
+        self.status="Reconnecting chat" if self.last_success is not None else "Connecting chat"
     def read(self):
         self.last_view=time.monotonic()
         tw_status,tw_messages=twitch.snapshot()
-        return {"youtube":self.status,"twitch":tw_status,"audience":viewer_stats.snapshot(),"messages":sorted(list(self.messages.values())+tw_messages,key=timestamp)[-400:]}
+        return {"youtube":self.display_status(),"twitch":tw_status,"audience":viewer_stats.snapshot(),"messages":sorted(list(self.messages.values())+tw_messages,key=timestamp)[-400:]}
     def apply(self, items):
         for item in items:
             s=item.get("snippet",{}); a=item.get("authorDetails",{}); kind=s.get("type")
@@ -59,7 +72,7 @@ class Chat:
             request=wire.Request(live_chat_id=self.chat_id,part=["id","snippet","authorDetails"])
             if self.page: request.page_token=self.page
             call=rpc(request,metadata=(("authorization","Bearer "+token),),timeout=900)
-            self.status="Connecting (streaming)"
+            self.connecting()
             try:
                 while time.monotonic()-self.last_view<45:
                     task=asyncio.ensure_future(call.read())
@@ -72,7 +85,7 @@ class Chat:
                     finally:
                         if not task.done(): task.cancel(); await asyncio.gather(task,return_exceptions=True)
                     if response is grpc.aio.EOF: return
-                    self.status="Connected · streaming"
+                    self.healthy("streaming")
                     if response.next_page_token: self.page=response.next_page_token
                     items=[]
                     for x in response.items:
@@ -84,6 +97,7 @@ class Chat:
             finally: call.cancel()
     async def worker(self):
         fallback_until=0
+        short_ends=0
         while True:
             try:
                 if time.monotonic()-self.last_view>=45:
@@ -92,29 +106,45 @@ class Chat:
                 if channel!=self.channel or cid!=self.chat_id:
                     self.reset(); self.channel=channel; self.chat_id=cid
                 if not cid:
+                    self.reconnecting_since=None
+                    self.last_success=None
                     self.status="No live chat available" if channel else "Connect YouTube in Settings"
                     await asyncio.sleep(15); continue
                 if time.monotonic()>=fallback_until:
                     try:
+                        started=time.monotonic()
                         await self.stream()
-                        await asyncio.sleep(2)
-                        continue
+                        if self.chat_id and time.monotonic()-self.last_view<45 and time.monotonic()-started<10:
+                            short_ends+=1
+                        else: short_ends=0
+                        if short_ends>=3:
+                            # Repeated short clean closures: use the proven REST reader temporarily.
+                            fallback_until=time.monotonic()+300
+                            short_ends=0
+                            self.page=None
+                        else:
+                            self.connecting()
+                            await asyncio.sleep(2)
+                            continue
                     except grpc.aio.AioRpcError as e:
                         if e.code()==grpc.StatusCode.RESOURCE_EXHAUSTED:
+                            self.reconnecting_since=None
                             self.status="YouTube quota/rate limit; backing off"; await asyncio.sleep(60); continue
                         if e.code()==grpc.StatusCode.DEADLINE_EXCEEDED: continue
                         self.page=None
+                        short_ends=0
                         fallback_until=time.monotonic()+300
                 params={"liveChatId":cid,"part":"id,snippet,authorDetails","maxResults":200}
                 if self.page: params["pageToken"]=self.page
                 result=await asyncio.to_thread(api,"liveChat/messages",params)
                 self.page=result.get("nextPageToken")
                 self.apply(result.get("items",[]))
-                self.status="Connected · polling fallback"
+                self.healthy("polling fallback")
                 if result.get("offlineAt"): self.reset()
-                await asyncio.sleep(max(5,result.get("pollingIntervalMillis",5000)/1000))
+                await asyncio.sleep(max(15,result.get("pollingIntervalMillis",15000)/1000))
             except asyncio.CancelledError: raise
             except Exception:
+                self.reconnecting_since=None
                 self.status="YouTube chat unavailable; retrying"; self.page=None
                 await asyncio.sleep(30)
 
