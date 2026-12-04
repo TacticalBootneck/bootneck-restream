@@ -129,15 +129,13 @@ def automatic_stream(video_id, saved_key="", preferred_id=""):
             params["pageToken"]=page["nextPageToken"]
         return choose_stream(event,items,saved_key,preferred_id)
 
-def route_credentials(video_id, stream_id):
+def route_credentials(video_id, stream_id, rebind=True):
     """Bind only explicitly controlled events. Never modify visibility or auto-start."""
     with LOCK:
         event=owned(video_id)
         details=event.get("contentDetails",{})
         if event["status"]["lifeCycleStatus"] not in ("created","ready"):
             raise HTTPException(409,"Event is not ready for preparation")
-        if details.get("enableAutoStart") is not False:
-            raise HTTPException(409,"Disable auto-start in YouTube Studio first")
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}",stream_id):
             raise HTTPException(400,"Invalid stream ID")
         items=api("liveStreams",{"part":"snippet,cdn,status","id":stream_id}).get("items",[])
@@ -156,6 +154,7 @@ def route_credentials(video_id, stream_id):
         # Do not send video if another event could automatically go live.
         verify_competitors(video_id,stream_id)
         if details.get("boundStreamId")!=stream_id:
+            if not rebind: raise HTTPException(409,"Selected event binding changed; prepare again")
             api("liveBroadcasts/bind",{"part":PART,"id":video_id,"streamId":stream_id},"POST")
         verified=verify_route(video_id,stream_id)
         return {"url":"rtmps://"+parsed.hostname+":443/live2","key":key,"event":verified,"stream_id":stream_id}
@@ -223,7 +222,18 @@ def verify_route(video_id,stream_id,allow_live=False):
             raise HTTPException(409,"Selected broadcast is no longer available for this action")
         if details.get("boundStreamId")!=stream_id:
             raise HTTPException(409,"Selected event ingest binding changed; clear and prepare again")
-        if details.get("enableAutoStart") is not False:
-            raise HTTPException(409,"Disable auto-start on the selected event in Studio before managed streaming")
         verify_competitors(video_id,stream_id)
         return summary(event)
+
+
+def activation_state(video_id,stream_id):
+    """Native auto-start is honoured; manual events are transitioned by the server."""
+    with LOCK:
+        event=verify_route(video_id,stream_id,allow_live=True)
+        if event["state"]=="live": return event
+        if event["state"]=="liveStarting": return event
+        if event["auto_start"] is True: return event
+        streams=api("liveStreams",{"part":"status","id":stream_id}).get("items",[])
+        if streams and streams[0].get("status",{}).get("streamStatus")=="active" and event["state"] in ("ready","testing"):
+            return transition(video_id,"live")
+        return event
