@@ -203,6 +203,8 @@ async def watch_source():
                 if managed_destinations is not None and managed_event and not managed_error:
                     async with managed_lock:
                         try:
+                            if not managed_event or not managed_stream_id or managed_error:
+                                raise HTTPException(409,'Session is not fully prepared')
                             credentials=await asyncio.to_thread(route_credentials,managed_event,managed_stream_id)
                             managed_details=credentials["event"]
                             await supervisor.start("youtube","1440p",6000,credentials)
@@ -225,6 +227,9 @@ async def watch_source():
                 for p in list(supervisor.tasks): await supervisor.stop(p)
                 auto_workers.clear()
                 if managed_event is None and managed_destinations is not None and managed_error is None: clear_managed_state()
+                elif managed_event and not managed_error:
+                    managed_error='OBS disconnected. End the event or clear and prepare again.'
+                    persist_managed()
             previous=ready
         await asyncio.sleep(2)
 
@@ -294,6 +299,8 @@ async def prepare_managed(item:ManagedSelection):
             raise HTTPException(409,"Stop existing destination workers first")
         if "twitch" in destinations and not connections.get("twitch")["key"]:
             raise HTTPException(409,"Configure Twitch stream key first")
+        if "youtube" in destinations and not re.fullmatch(r"[A-Za-z0-9_-]{11}",item.video_id):
+            raise HTTPException(400,"Select an exact YouTube broadcast first")
         managed_event=item.video_id if "youtube" in destinations else None
         managed_destinations=destinations
         managed_error=None
@@ -306,8 +313,8 @@ async def prepare_managed(item:ManagedSelection):
                 managed_details=credentials["event"]
                 persist_managed()
                 # Do not start the encoder until OBS arrives and binding is revalidated.
-        except BaseException:
-            managed_error="Preparation failed. Stop OBS and clear session before retrying."
+        except BaseException as exc:
+            managed_error=str(exc.detail) if isinstance(exc,HTTPException) else "Preparation failed. Stop OBS and clear session before retrying."
             persist_managed()
             raise
         return {"prepared":True,"video_id":managed_event,"event":managed_details}
@@ -317,6 +324,7 @@ async def managed_live():
     async with managed_lock:
         if not managed_destinations or not source_state["ready"]:
             raise HTTPException(409,"Prepare event and start OBS first")
+        if managed_error: raise HTTPException(409,managed_error)
         result={"state":"Twitch-only session"}
         if managed_event:
             if managed_error or "youtube" not in supervisor.tasks: raise HTTPException(409,managed_error or "Waiting for verified YouTube ingest; check status")
@@ -343,14 +351,19 @@ async def managed_end():
         if managed_event:
             def finish():
                 with LOCK:
-                    event=summary(owned(managed_event))
-                    return event if event["state"]=="complete" else transition(managed_event,"complete")
+                    try: event=summary(owned(managed_event))
+                    except HTTPException as exc:
+                        if exc.status_code==404: return {"state":"missing"}
+                        raise
+                    if event["state"] in ("created","ready","complete"): return event
+                    return transition(managed_event,"complete")
             result=await asyncio.to_thread(finish)
         await supervisor.stop("youtube")
         if managed_destinations and "twitch" in managed_destinations: await supervisor.stop("twitch")
         managed_event=None
         managed_details=None
         managed_stream_id=None
+        managed_error=None
         persist_managed()
         # Retain auto-start suppression until OBS stops or operator clears.
         return result
