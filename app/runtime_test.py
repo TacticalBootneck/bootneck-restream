@@ -101,4 +101,21 @@ class AudienceTests(unittest.TestCase):
         self.assertEqual(result["viewers"],7)
         self.assertEqual(result["views"],123)
 
+class ChatStatusTests(unittest.TestCase):
+    def test_short_renewal_keeps_status_stable(self):
+        from .livechat import Chat
+        chat=Chat()
+        chat.healthy("streaming")
+        chat.connecting()
+        self.assertTrue(chat.display_status().startswith("Connected"))
+        chat.reconnecting_since-=21
+        self.assertEqual(chat.display_status(),"Reconnecting chat")
+        chat.healthy("polling fallback")
+        self.assertEqual(chat.display_status(),"Connected · polling fallback")
+    def test_initial_connection_not_marked_healthy(self):
+        from .livechat import Chat
+        chat=Chat()
+        chat.connecting()
+        self.assertEqual(chat.display_status(),"Connecting chat")
+
 if __name__=="__main__":unittest.main(verbosity=2)
