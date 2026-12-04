@@ -25,13 +25,15 @@ async def lifespan(app):
     task = asyncio.create_task(watch_source())
     twitch_task = asyncio.create_task(twitch.worker())
     youtube_chat_task = asyncio.create_task(chat_reader.worker())
+    telemetry_task = asyncio.create_task(monitor.worker(lambda:dict(source_state),managed_status,lambda:dict(supervisor.states)))
     try:
         yield
     finally:
         task.cancel()
         twitch_task.cancel()
         youtube_chat_task.cancel()
-        await asyncio.gather(task, twitch_task, youtube_chat_task, return_exceptions=True)
+        telemetry_task.cancel()
+        await asyncio.gather(task, twitch_task, youtube_chat_task, telemetry_task, return_exceptions=True)
         await supervisor.close()
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -106,6 +108,13 @@ from . import twitch
 app.include_router(twitch.router(authenticate, mutation))
 from . import platform_actions
 app.include_router(platform_actions.router(authenticate, mutation))
+from . import profiles
+from .telemetry import monitor
+app.include_router(profiles.router(authenticate,mutation))
+
+@app.get('/api/telemetry')
+async def telemetry(user=Depends(authenticate)):
+    return monitor.snapshot()
 
 class Selection(BaseModel):
     quality: str = "1440p"
