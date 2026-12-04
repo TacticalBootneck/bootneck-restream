@@ -152,9 +152,13 @@ def route_credentials(video_id, stream_id):
         parsed=urllib.parse.urlsplit(url)
         if parsed.scheme!="rtmps" or parsed.hostname not in ("a.rtmps.youtube.com","b.rtmps.youtube.com","x.rtmps.youtube.com") or parsed.port not in (None,443) or parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path.rstrip("/")!="/live2" or not re.fullmatch(r"[A-Za-z0-9_./=-]{1,512}",key):
             raise HTTPException(409,"Unsupported secure YouTube ingest")
+        # A reusable ingest can be shared by several scheduled broadcasts.
+        # Do not send video if another event could automatically go live.
+        verify_competitors(video_id,stream_id)
         if details.get("boundStreamId")!=stream_id:
             api("liveBroadcasts/bind",{"part":PART,"id":video_id,"streamId":stream_id},"POST")
-        return {"url":"rtmps://"+parsed.hostname+":443/live2","key":key}
+        verified=verify_route(video_id,stream_id)
+        return {"url":"rtmps://"+parsed.hostname+":443/live2","key":key,"event":verified,"stream_id":stream_id}
 
 def transition(video_id, target):
     with LOCK:
@@ -193,3 +197,33 @@ def save_metadata(video_id,item):
         if not all(verified.values()):
             raise HTTPException(409,{"message":"YouTube metadata did not match after saving","verified":verified})
         return {"saved":True,"verified":verified,"actual":{"title":actual["title"],"description":actual.get("description",""),"tags":actual.get("tags",[])}}
+
+def verify_competitors(video_id, stream_id):
+    for status in ("upcoming","active"):
+        params={"part":PART,"broadcastStatus":status,"broadcastType":"all","maxResults":50}
+        for _ in range(20):
+            result=api("liveBroadcasts",params)
+            for other in result.get("items",[]):
+                if other["id"]==video_id: continue
+                details=other.get("contentDetails",{})
+                state=other.get("status",{}).get("lifeCycleStatus")
+                if details.get("boundStreamId")==stream_id and (details.get("enableAutoStart") is not False or state in ("live","testing","liveStarting","testStarting")):
+                    raise HTTPException(409,"Another broadcast can use this ingest: "+other.get("snippet",{}).get("title",other["id"])+". Disable its auto-start or use a different ingest.")
+            token=result.get("nextPageToken")
+            if not token: break
+            params["pageToken"]=token
+        else: raise HTTPException(409,"Could not verify all competing broadcasts")
+
+def verify_route(video_id,stream_id,allow_live=False):
+    with LOCK:
+        event=owned(video_id)
+        details=event.get("contentDetails",{})
+        state=event.get("status",{}).get("lifeCycleStatus")
+        if state not in (("created","ready","testing","live","liveStarting") if allow_live else ("created","ready")):
+            raise HTTPException(409,"Selected broadcast is no longer available for this action")
+        if details.get("boundStreamId")!=stream_id:
+            raise HTTPException(409,"Selected event ingest binding changed; clear and prepare again")
+        if details.get("enableAutoStart") is not False:
+            raise HTTPException(409,"Disable auto-start on the selected event in Studio before managed streaming")
+        verify_competitors(video_id,stream_id)
+        return summary(event)
