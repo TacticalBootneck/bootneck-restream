@@ -5,6 +5,8 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse
 from .connections import cipher
+from . import activity
+from datetime import datetime
 from websockets.asyncio.client import connect
 
 CONFIG=Path("/run/secrets/twitch-oauth.env")
@@ -12,6 +14,8 @@ TOKEN=Path("/data/twitch-oauth.enc")
 CALLBACK="https://stream.bootneckhosting.com/auth/twitch/callback"
 SCOPE="user:read:chat"
 WRITE_SCOPES={"user:write:chat","channel:manage:broadcast"}
+ALERT_SCOPES={"moderator:read:followers","channel:read:subscriptions","bits:read"}
+alert_status={}
 LOCK=threading.RLock()
 pending={}
 messages={}
@@ -73,6 +77,7 @@ def validate():
         if v.get("client_id")!=config()[0] or v.get("user_id")!=d["user_id"] or SCOPE not in v.get("scopes",[]):
             TOKEN.unlink(missing_ok=True)
             raise HTTPException(401,"Reconnect Twitch")
+        d["scope"]=v.get("scopes",[])
         return d
 
 def subscribe(session,d):
@@ -80,8 +85,36 @@ def subscribe(session,d):
     for kind in ("channel.chat.message","channel.chat.message_delete","channel.chat.clear","channel.chat.clear_user_messages"):
         req("https://api.twitch.tv/helix/eventsub/subscriptions",{"type":kind,"version":"1","condition":{"broadcaster_user_id":d["user_id"],"user_id":d["user_id"]},"transport":{"method":"websocket","session_id":session}},d["access_token"],cid)
 
+    specs=[("channel.follow","2","moderator:read:followers",{"broadcaster_user_id":d["user_id"],"moderator_user_id":d["user_id"]}),("channel.subscribe","1","channel:read:subscriptions",None),("channel.subscription.message","1","channel:read:subscriptions",None),("channel.subscription.gift","1","channel:read:subscriptions",None),("channel.cheer","1","bits:read",None),("channel.raid","1",None,{"to_broadcaster_user_id":d["user_id"]})]
+    for kind,version,scope,condition in specs:
+        if scope and scope not in d.get("scope",[]):
+            alert_status[kind]="Reconnect Twitch";continue
+        try:
+            req("https://api.twitch.tv/helix/eventsub/subscriptions",{"type":kind,"version":version,"condition":condition or {"broadcaster_user_id":d["user_id"]},"transport":{"method":"websocket","session_id":session}},d["access_token"],cid)
+            alert_status[kind]="Connected"
+        except HTTPException as exc:
+            alert_status[kind]="Unavailable ("+str(exc.status_code)+")"
+
+def ingest_alert(packet,kind,e):
+    name=e.get("user_name") or "Anonymous"
+    if kind=="channel.follow": k,detail="follow","New follower"
+    elif kind=="channel.subscribe":
+        if e.get("is_gift"):return
+        k,detail="subscribe","Tier "+str(e.get("tier","1000"))[0]
+    elif kind=="channel.subscription.message":k,detail="resubscribe",str(e.get("cumulative_months","?"))+" months"
+    elif kind=="channel.subscription.gift":k,detail="gift_subs",str(e.get("total",0))+" gifted subscriptions"
+    elif kind=="channel.cheer":k,detail="bits",str(e.get("bits",0))+" Bits"
+    elif kind=="channel.raid":k,detail="raid",str(e.get("viewers",0))+" viewers";name=e.get("from_broadcaster_user_name") or "Unknown"
+    else:return
+    t=datetime.fromisoformat(packet["metadata"]["message_timestamp"].replace("Z","+00:00")).timestamp()
+    activity.emit("tw:"+packet["metadata"]["message_id"],"twitch",k,name,detail,t)
+
 def ingest(packet):
     p=packet["payload"]; e=p["event"]; kind=p["subscription"]["type"]
+    if not kind.startswith("channel.chat."):
+        try: ingest_alert(packet,kind,e)
+        except Exception: pass
+        return
     with LOCK:
         if kind=="channel.chat.message_delete": messages.pop(e.get("message_id"),None); return
         if kind=="channel.chat.clear": messages.clear(); return
@@ -125,7 +158,10 @@ async def worker():
                 last=time.monotonic()
                 kind=packet["metadata"]["message_type"]
                 if kind=="notification": ingest(packet)
-                elif kind=="revocation": raise RuntimeError("Subscription revoked")
+                elif kind=="revocation":
+                    revoked=packet.get("payload",{}).get("subscription",{}).get("type","")
+                    if revoked.startswith("channel.chat."): raise RuntimeError("Chat subscription revoked")
+                    alert_status[revoked]="Revoked; reconnect Twitch"
                 elif kind=="session_reconnect":
                     url=packet["payload"]["session"]["reconnect_url"]
                     parsed=urllib.parse.urlsplit(url)
@@ -152,7 +188,7 @@ def router(authenticate,mutation):
         state=secrets.token_urlsafe(32)
         with LOCK:
             pending.clear(); pending[state]=time.monotonic()+600
-        return {"url":"https://id.twitch.tv/oauth2/authorize?"+urllib.parse.urlencode({"client_id":cid,"redirect_uri":CALLBACK,"response_type":"code","scope":" ".join([SCOPE,*sorted(WRITE_SCOPES)]),"state":state,"force_verify":"true"})}
+        return {"url":"https://id.twitch.tv/oauth2/authorize?"+urllib.parse.urlencode({"client_id":cid,"redirect_uri":CALLBACK,"response_type":"code","scope":" ".join([SCOPE,*sorted(WRITE_SCOPES|ALERT_SCOPES)]),"state":state,"force_verify":"true"})}
     @r.get("/auth/twitch/callback")
     def callback(request:Request,user=Depends(authenticate)):
         global generation
@@ -171,7 +207,7 @@ def router(authenticate,mutation):
     def account(user=Depends(authenticate)):
         with LOCK:
             d=load()
-            return {"connected":bool(d),"login":d.get("login"),"status":status,"write_enabled":WRITE_SCOPES.issubset(d.get("scope",[]))}
+            return {"connected":bool(d),"login":d.get("login"),"status":status,"write_enabled":WRITE_SCOPES.issubset(d.get("scope",[])),"alerts_enabled":ALERT_SCOPES.issubset(d.get("scope",[])),"alert_status":dict(alert_status)}
     @r.post("/api/twitch/disconnect",dependencies=[Depends(mutation)])
     def disconnect():
         global generation,status
