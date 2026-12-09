@@ -25,7 +25,7 @@ def emit(event_id,platform,kind,name,detail="",timestamp=None):
 def events(after=0):
     with LOCK,db() as c:
         c.row_factory=sqlite3.Row
-        return [dict(x) for x in c.execute("SELECT seq,platform,kind,name,detail,timestamp FROM events WHERE seq>? ORDER BY seq DESC LIMIT 100",(after,)).fetchall()[::-1]]
+        return [dict(x) for x in c.execute("SELECT seq,event_id,platform,kind,name,detail,timestamp FROM events WHERE seq>? ORDER BY seq DESC LIMIT 100",(after,)).fetchall()[::-1]]
 def get(key,default):
     with LOCK,db() as c:
         row=c.execute("SELECT value FROM settings WHERE key=?",(key,)).fetchone()
@@ -41,7 +41,7 @@ LABELS={"follow":"New follower","subscribe":"New subscriber","resubscribe":"Resu
 def chat_entries():
     enabled=set(settings().get("enabled",[]))
     cutoff=time.time()-3600*12
-    return [{"id":"activity:"+str(e["seq"]),"platform":e["platform"].capitalize() if e["platform"]=="twitch" else "YouTube","author":e["name"],"text":e["detail"],"time":datetime.fromtimestamp(e["timestamp"],timezone.utc).isoformat(),"badges":[],"activity":LABELS[e["kind"]]} for e in events() if e["kind"] in enabled and e["timestamp"]>=cutoff]
+    return [{"id":e["event_id"][3:] if e["event_id"].startswith("yt:") else "activity:"+str(e["seq"]),"platform":e["platform"].capitalize() if e["platform"]=="twitch" else "YouTube","author":e["name"],"text":e["detail"],"time":datetime.fromtimestamp(e["timestamp"],timezone.utc).isoformat(),"badges":[],"activity":LABELS[e["kind"]]} for e in events() if e["kind"] in enabled and e["timestamp"]>=cutoff]
 
 def router(authenticate,mutation):
     r=APIRouter()
