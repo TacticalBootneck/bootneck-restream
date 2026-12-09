@@ -40,7 +40,9 @@ class Chat:
     def read(self):
         self.last_view=time.monotonic()
         tw_status,tw_messages=twitch.snapshot()
-        return {"youtube":self.display_status(),"twitch":tw_status,"audience":viewer_stats.snapshot(),"messages":sorted(list(self.messages.values())+tw_messages,key=timestamp)[-400:]}
+        try: alerts=activity.chat_entries()
+        except Exception: alerts=[]
+        return {"youtube":self.display_status(),"twitch":tw_status,"audience":viewer_stats.snapshot(),"messages":sorted(list(self.messages.values())+tw_messages+alerts,key=timestamp)[-400:]}
     def apply(self, items):
         for item in items:
             s=item.get("snippet",{}); a=item.get("authorDetails",{}); kind=s.get("type")
@@ -58,6 +60,7 @@ class Chat:
                     paid=s.get("superChatDetails") or s.get("superStickerDetails") or {}
                     detail=paid.get("amountDisplayString") or s.get("displayMessage") or ""
                     activity.emit("yt:"+item["id"],"youtube",kinds[kind],a.get("displayName"),detail,t)
+                    if kinds[kind] in activity.settings().get("enabled",[]) and t>=time.time()-180: continue
                 except Exception: pass
             if not s.get("displayMessage"): continue
             badges=[label for field,label in (("isChatOwner","Owner"),("isChatModerator","Mod"),("isChatSponsor","Member"),("isVerified","Verified")) if a.get(field)]
