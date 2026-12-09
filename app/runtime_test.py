@@ -118,4 +118,64 @@ class ChatStatusTests(unittest.TestCase):
         chat.connecting()
         self.assertEqual(chat.display_status(),"Connecting chat")
 
+class V21Tests(unittest.TestCase):
+    def setUp(self):
+        from . import sessions,activity
+        self.tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        for p in (patch.object(sessions,"DB",Path(self.tmp.name)/"sessions.sqlite"),patch.object(activity,"DB",Path(self.tmp.name)/"activity.sqlite"),patch.dict(os.environ,{"ADMIN_USER":"test","ADMIN_PASSWORD":"disposable-test-password"})):
+            p.start();self.addCleanup(p.stop)
+        sessions.attempts.clear()
+    def test_persistent_session_and_revocation(self):
+        from . import sessions
+        token=sessions.issue()
+        self.assertTrue(sessions.valid(token))
+        with sessions.connect() as db:
+            self.assertEqual(db.execute("SELECT token FROM sessions").fetchone()[0],sessions.digest(token))
+        with patch.dict(os.environ,{"ADMIN_PASSWORD":"different-password"}):
+            self.assertFalse(sessions.valid(token))
+        sessions.revoke(token)
+        self.assertFalse(sessions.valid(token))
+    def test_notification_dedup_and_filter(self):
+        from . import activity
+        for _ in range(2):activity.emit("tw:123","twitch","follow","Example","New follower")
+        self.assertEqual(len(activity.events()),1)
+        self.assertEqual(activity.chat_entries()[0]["activity"],"New follower")
+        activity.put("settings",{"enabled":[]})
+        self.assertEqual(activity.chat_entries(),[])
+    def test_youtube_paid_message_once(self):
+        from .livechat import Chat
+        from datetime import datetime,timezone
+        chat=Chat()
+        item={"id":"paid-id","snippet":{"type":"superChatEvent","publishedAt":datetime.now(timezone.utc).isoformat(),"displayMessage":"Excellent","superChatDetails":{"amountDisplayString":"£10.00"}},"authorDetails":{"displayName":"Example"}}
+        chat.apply([item,item])
+        rows=[x for x in chat.read()["messages"] if x["id"]=="paid-id"]
+        self.assertEqual(len(rows),1)
+        self.assertEqual(rows[0]["activity"],"Super Chat")
+        self.assertIn("£10.00",rows[0]["text"])
+        self.assertIn("Excellent",rows[0]["text"])
+    def test_twitch_event_and_gift_dedup(self):
+        from . import twitch,activity
+        from datetime import datetime,timezone
+        packet={"metadata":{"message_id":"unique","message_timestamp":datetime.now(timezone.utc).isoformat()},"payload":{"subscription":{"type":"channel.follow"},"event":{"user_name":"Example"}}}
+        twitch.ingest(packet);twitch.ingest(packet)
+        self.assertEqual(len(activity.events()),1)
+        twitch.ingest_alert(packet,"channel.subscribe",{"is_gift":True})
+        self.assertEqual(len(activity.events()),1)
+    def test_subscriber_baseline(self):
+        from . import subscribers,activity
+        from datetime import datetime,timezone
+        def item(i):return {"id":i,"snippet":{"publishedAt":datetime.now(timezone.utc).isoformat()},"subscriberSnippet":{"title":i}}
+        with patch.object(subscribers.youtube,"load",return_value={"channel":{"id":"test"}}),patch.object(subscribers,"api",side_effect=[{"items":[item("old")]},{"items":[item("new"),item("old")]},{"items":[item("new"),item("old")]}]):
+            subscribers.poll();self.assertEqual(activity.events(),[])
+            subscribers.poll();subscribers.poll()
+        self.assertEqual(len(activity.events()),1)
+        self.assertEqual(activity.events()[0]["name"],"new")
+    def test_background_collection(self):
+        from .livechat import Chat
+        chat=Chat();chat.last_view=-100
+        self.assertFalse(chat.interested())
+        chat.collect_live=lambda:True
+        self.assertTrue(chat.interested())
+
 if __name__=="__main__":unittest.main(verbosity=2)
