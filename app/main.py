@@ -24,7 +24,9 @@ async def lifespan(app):
     restore_managed()
     task = asyncio.create_task(watch_source())
     twitch_task = asyncio.create_task(twitch.worker())
+    chat_reader.collect_live=lambda: bool(source_state.get('ready') and managed_event and managed_phase in ('waiting_youtube','live'))
     youtube_chat_task = asyncio.create_task(chat_reader.worker())
+    subscriber_task=asyncio.create_task(subscribers.worker())
     audience_task = asyncio.create_task(viewer_stats.worker(chat_reader,lambda:managed_event))
     telemetry_task = asyncio.create_task(monitor.worker(lambda:dict(source_state),managed_status,lambda:dict(supervisor.states)))
     try:
@@ -35,7 +37,8 @@ async def lifespan(app):
         youtube_chat_task.cancel()
         telemetry_task.cancel()
         audience_task.cancel()
-        await asyncio.gather(task, twitch_task, youtube_chat_task, telemetry_task, audience_task, return_exceptions=True)
+        subscriber_task.cancel()
+        await asyncio.gather(task, twitch_task, youtube_chat_task, telemetry_task, audience_task, subscriber_task, return_exceptions=True)
         await supervisor.close()
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -55,7 +58,7 @@ def mutation(request: Request, user=Depends(authenticate)):
         raise HTTPException(403, "Missing action header")
 
 app.include_router(sessions.router(mutation))
-from . import activity
+from . import activity, subscribers
 app.include_router(activity.router(authenticate,mutation))
 
 from .youtube import router as youtube_router
