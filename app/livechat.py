@@ -8,6 +8,7 @@ from .broadcasts import api
 from .youtube import LOCK, load, access_token
 from . import twitch, yt_wire_pb2 as wire
 from .viewer_stats import viewer_stats
+from . import activity
 
 def timestamp(m):
     try: return datetime.fromisoformat(m.get("time","").replace("Z","+00:00")).timestamp()
@@ -50,6 +51,14 @@ class Chat:
                 banned=s.get("userBannedDetails",{}).get("bannedUserDetails",{}).get("channelId")
                 if banned: self.messages={k:v for k,v in self.messages.items() if v.get("author_id")!=banned}
                 continue
+            kinds={"superChatEvent":"super_chat","superStickerEvent":"super_sticker","newSponsorEvent":"member","memberMilestoneChatEvent":"member_milestone","membershipGiftingEvent":"gift_membership"}
+            if kind in kinds:
+                try:
+                    t=datetime.fromisoformat(s["publishedAt"].replace("Z","+00:00")).timestamp()
+                    paid=s.get("superChatDetails") or s.get("superStickerDetails") or {}
+                    detail=paid.get("amountDisplayString") or s.get("displayMessage") or ""
+                    activity.emit("yt:"+item["id"],"youtube",kinds[kind],a.get("displayName"),detail,t)
+                except Exception: pass
             if not s.get("displayMessage"): continue
             badges=[label for field,label in (("isChatOwner","Owner"),("isChatModerator","Mod"),("isChatSponsor","Member"),("isVerified","Verified")) if a.get(field)]
             paid=s.get("superChatDetails",s.get("superStickerDetails",{})).get("amountDisplayString")
@@ -91,7 +100,7 @@ class Chat:
                     for x in response.items:
                         s=x.snippet; a=x.author_details
                         if s.type==4: self.chat_id=None; self.messages.clear(); return
-                        items.append({"id":x.id,"snippet":{"type":{2:"tombstone",10:"userBannedEvent"}.get(s.type,"message"),"displayMessage":s.display_message,"publishedAt":s.published_at,"userBannedDetails":{"bannedUserDetails":{"channelId":s.user_banned_details.banned_user_details.channel_id}},"superChatDetails":{"amountDisplayString":s.super_chat_details.amount_display_string or s.super_sticker_details.amount_display_string}},"authorDetails":{"displayName":a.display_name,"channelId":a.channel_id or s.author_channel_id,"isChatOwner":a.is_chat_owner,"isChatModerator":a.is_chat_moderator,"isChatSponsor":a.is_chat_sponsor,"isVerified":a.is_verified}})
+                        items.append({"id":x.id,"snippet":{"type":{2:"tombstone",10:"userBannedEvent",7:"newSponsorEvent",15:"superChatEvent",16:"superStickerEvent",17:"memberMilestoneChatEvent",18:"membershipGiftingEvent"}.get(s.type,"message"),"displayMessage":s.display_message,"publishedAt":s.published_at,"userBannedDetails":{"bannedUserDetails":{"channelId":s.user_banned_details.banned_user_details.channel_id}},"superChatDetails":{"amountDisplayString":s.super_chat_details.amount_display_string or s.super_sticker_details.amount_display_string}},"authorDetails":{"displayName":a.display_name,"channelId":a.channel_id or s.author_channel_id,"isChatOwner":a.is_chat_owner,"isChatModerator":a.is_chat_moderator,"isChatSponsor":a.is_chat_sponsor,"isVerified":a.is_verified}})
                     self.apply(items)
                     if response.offline_at: self.chat_id=None; self.messages.clear(); return
             finally: call.cancel()
