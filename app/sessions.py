@@ -1,6 +1,7 @@
 """Persistent opaque sessions, stored as hashes; credentials remain in environment."""
 import os,time,secrets,hashlib,hmac,sqlite3,threading
 from pathlib import Path
+from contextlib import contextmanager, closing
 from fastapi import APIRouter,Request,HTTPException
 from fastapi.responses import HTMLResponse,RedirectResponse
 from pydantic import BaseModel,Field
@@ -11,10 +12,11 @@ attempts=[]
 def digest(token): return hashlib.sha256(token.encode()).hexdigest()
 def epoch():
     return hmac.new(os.environ.get("ADMIN_PASSWORD","").encode(),os.environ.get("ADMIN_USER","admin").encode(),hashlib.sha256).hexdigest()
+@contextmanager
 def connect():
-    db=sqlite3.connect(DB,timeout=5)
-    db.execute("CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, epoch TEXT NOT NULL, created INTEGER NOT NULL)")
-    return db
+    with closing(sqlite3.connect(DB,timeout=5)) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, epoch TEXT NOT NULL, created INTEGER NOT NULL)")
+        yield db
 def issue():
     token=secrets.token_urlsafe(48)
     with LOCK,connect() as db:
@@ -48,7 +50,7 @@ def router(mutation):
             now=time.monotonic()
             attempts[:]=[t for t in attempts if now-t<60]
             if len(attempts)>=8:raise HTTPException(429,"Too many failed attempts; retry in one minute")
-            good=hmac.compare_digest(item.username.encode(),os.getenv("ADMIN_USER","admin").encode()) & hmac.compare_digest(item.password.encode(),os.getenv("ADMIN_PASSWORD","").encode())
+            good=bool(os.getenv("ADMIN_PASSWORD")) and hmac.compare_digest(item.username.encode(),os.getenv("ADMIN_USER","admin").encode()) & hmac.compare_digest(item.password.encode(),os.getenv("ADMIN_PASSWORD","").encode())
             if not good:
                 attempts.append(now)
                 raise HTTPException(401,"Invalid credentials")
