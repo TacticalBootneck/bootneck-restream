@@ -17,6 +17,7 @@ def timestamp(m):
 class Chat:
     def __init__(self):
         self.last_view=0
+        self.collect_live=lambda:False
         self.reset()
     def reset(self):
         self.channel=None
@@ -26,6 +27,8 @@ class Chat:
         self.status="Waiting for a live YouTube broadcast"
         self.last_success=None
         self.reconnecting_since=None
+    def interested(self):
+        return self.collect_live() or time.monotonic()-self.last_view<45
     def display_status(self):
         if self.reconnecting_since is not None and self.last_success is not None and time.monotonic()-self.reconnecting_since<20:
             return "Connected · renewing chat connection"
@@ -42,7 +45,8 @@ class Chat:
         tw_status,tw_messages=twitch.snapshot()
         try: alerts=activity.chat_entries()
         except Exception: alerts=[]
-        return {"youtube":self.display_status(),"twitch":tw_status,"audience":viewer_stats.snapshot(),"messages":sorted(list(self.messages.values())+tw_messages+alerts,key=timestamp)[-400:]}
+        merged={ (m["platform"],m["id"]):m for m in list(self.messages.values())+tw_messages+alerts }
+        return {"youtube":self.display_status(),"twitch":tw_status,"audience":viewer_stats.snapshot(),"messages":sorted(merged.values(),key=timestamp)[-400:]}
     def apply(self, items):
         for item in items:
             s=item.get("snippet",{}); a=item.get("authorDetails",{}); kind=s.get("type")
@@ -58,9 +62,9 @@ class Chat:
                 try:
                     t=datetime.fromisoformat(s["publishedAt"].replace("Z","+00:00")).timestamp()
                     paid=s.get("superChatDetails") or s.get("superStickerDetails") or {}
-                    detail=paid.get("amountDisplayString") or s.get("displayMessage") or ""
+                    detail=" · ".join(dict.fromkeys(x for x in (paid.get("amountDisplayString"),s.get("displayMessage")) if x))
                     activity.emit("yt:"+item["id"],"youtube",kinds[kind],a.get("displayName"),detail,t)
-                    if kinds[kind] in activity.settings().get("enabled",[]) and t>=time.time()-180: continue
+
                 except Exception: pass
             if not s.get("displayMessage"): continue
             badges=[label for field,label in (("isChatOwner","Owner"),("isChatModerator","Mod"),("isChatSponsor","Member"),("isVerified","Verified")) if a.get(field)]
@@ -86,12 +90,12 @@ class Chat:
             call=rpc(request,metadata=(("authorization","Bearer "+token),),timeout=900)
             self.connecting()
             try:
-                while time.monotonic()-self.last_view<45:
+                while self.interested():
                     task=asyncio.ensure_future(call.read())
                     try:
                         while not task.done():
                             await asyncio.wait({task},timeout=2)
-                            if time.monotonic()-self.last_view>=45 or await asyncio.to_thread(lambda:load().get("channel",{}).get("id"))!=self.channel:
+                            if not self.interested() or await asyncio.to_thread(lambda:load().get("channel",{}).get("id"))!=self.channel:
                                 return
                         response=task.result()
                     finally:
@@ -112,7 +116,7 @@ class Chat:
         short_ends=0
         while True:
             try:
-                if time.monotonic()-self.last_view>=45:
+                if not self.interested():
                     self.reset(); await asyncio.sleep(2); continue
                 channel,cid=await asyncio.to_thread(self.discover)
                 if channel!=self.channel or cid!=self.chat_id:
@@ -126,7 +130,7 @@ class Chat:
                     try:
                         started=time.monotonic()
                         await self.stream()
-                        if self.chat_id and time.monotonic()-self.last_view<45 and time.monotonic()-started<10:
+                        if self.chat_id and self.interested() and time.monotonic()-started<10:
                             short_ends+=1
                         else: short_ends=0
                         if short_ends>=3:
