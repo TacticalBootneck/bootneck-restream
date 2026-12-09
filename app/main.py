@@ -55,6 +55,8 @@ def mutation(request: Request, user=Depends(authenticate)):
         raise HTTPException(403, "Missing action header")
 
 app.include_router(sessions.router(mutation))
+from . import activity
+app.include_router(activity.router(authenticate,mutation))
 
 from .youtube import router as youtube_router
 app.include_router(youtube_router(authenticate, mutation))
