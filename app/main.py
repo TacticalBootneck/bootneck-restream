@@ -40,16 +40,21 @@ async def lifespan(app):
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
-def authenticate(credentials: HTTPBasicCredentials = Depends(security)):
-    valid_user = secrets.compare_digest(credentials.username.encode(), os.getenv("ADMIN_USER", "admin").encode())
-    valid_password = secrets.compare_digest(credentials.password.encode(), os.getenv("ADMIN_PASSWORD", "").encode())
-    if not (valid_user and valid_password):
-        raise HTTPException(401, "Unauthorized", headers={"WWW-Authenticate": "Basic"})
-    return credentials.username
+from .sessions import authenticate
+from . import sessions
+from fastapi.responses import RedirectResponse
+
+@app.exception_handler(401)
+async def login_required(request:Request,exc):
+    if request.url.path in ('/','/chat'):
+        return RedirectResponse('/login',303)
+    return JSONResponse({'detail':exc.detail},status_code=401,headers={'Cache-Control':'no-store'})
 
 def mutation(request: Request, user=Depends(authenticate)):
     if request.headers.get("x-bootneck-action") != "1":
         raise HTTPException(403, "Missing action header")
+
+app.include_router(sessions.router(mutation))
 
 from .youtube import router as youtube_router
 app.include_router(youtube_router(authenticate, mutation))
