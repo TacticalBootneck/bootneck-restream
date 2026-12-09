@@ -1,17 +1,20 @@
-"""Bounded durable activity log; public overlay uses a separate revocable capability."""
+"""Bounded durable activity log for the private unified chat."""
 import sqlite3,threading,time,hashlib,secrets,json
 from pathlib import Path
+from contextlib import contextmanager, closing
+from datetime import datetime, timezone
 from fastapi import APIRouter,Depends,HTTPException,Request
 from fastapi.responses import HTMLResponse,JSONResponse
 from pydantic import BaseModel,Field
 DB=Path("/data/activity-v21.sqlite")
 LOCK=threading.RLock()
 KINDS={"follow","subscribe","resubscribe","gift_subs","bits","raid","super_chat","super_sticker","member","member_milestone","gift_membership","youtube_subscribe"}
+@contextmanager
 def db():
-    c=sqlite3.connect(DB,timeout=5)
-    c.execute("CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT UNIQUE, platform TEXT, kind TEXT, name TEXT, detail TEXT, timestamp REAL)")
-    c.execute("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT)")
-    return c
+    with closing(sqlite3.connect(DB,timeout=5)) as c, c:
+        c.execute("CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT UNIQUE, platform TEXT, kind TEXT, name TEXT, detail TEXT, timestamp REAL)")
+        c.execute("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT)")
+        yield c
 def emit(event_id,platform,kind,name,detail="",timestamp=None):
     if kind not in KINDS or platform not in ("youtube","twitch") or not event_id:return
     t=time.time() if timestamp is None else timestamp
@@ -29,16 +32,17 @@ def get(key,default):
         return json.loads(row[0]) if row else default
 def put(key,value):
     with LOCK,db() as c:c.execute("INSERT OR REPLACE INTO settings VALUES (?,?)",(key,json.dumps(value)))
-def check(token):
-    expected=get("overlay_hash","")
-    if not token or len(token)>128 or not expected or not secrets.compare_digest(expected,hashlib.sha256(token.encode()).hexdigest()):
-        raise HTTPException(401,"Invalid alert link")
 class Settings(BaseModel):
     enabled:list[str]=Field(default_factory=lambda:sorted(KINDS),max_length=20)
-    duration:int=Field(default=5,ge=2,le=15)
-    volume:int=Field(default=30,ge=0,le=100)
 def settings():
     return get("settings",Settings().model_dump())
+LABELS={"follow":"New follower","subscribe":"New subscriber","resubscribe":"Resubscription","gift_subs":"Gifted subscriptions","bits":"Bits","raid":"Incoming raid","super_chat":"Super Chat","super_sticker":"Super Sticker","member":"New member","member_milestone":"Membership milestone","gift_membership":"Gifted memberships","youtube_subscribe":"New public subscriber"}
+
+def chat_entries():
+    enabled=set(settings().get("enabled",[]))
+    cutoff=time.time()-3600*12
+    return [{"id":"activity:"+str(e["seq"]),"platform":e["platform"].capitalize() if e["platform"]=="twitch" else "YouTube","author":e["name"],"text":e["detail"],"time":datetime.fromtimestamp(e["timestamp"],timezone.utc).isoformat(),"badges":[],"activity":LABELS[e["kind"]]} for e in events() if e["kind"] in enabled and e["timestamp"]>=cutoff]
+
 def router(authenticate,mutation):
     r=APIRouter()
     @r.get("/api/activity")
@@ -47,21 +51,8 @@ def router(authenticate,mutation):
     def configure(item:Settings):
         if not set(item.enabled)<=KINDS:raise HTTPException(400,"Unknown alert kind")
         put("settings",item.model_dump());return {"saved":True}
-    @r.post("/api/activity/link",dependencies=[Depends(mutation)])
-    def link():
-        token=secrets.token_urlsafe(32);put("overlay_hash",hashlib.sha256(token.encode()).hexdigest())
-        return {"url":"https://stream.bootneckhosting.com/alerts/overlay#"+token}
-    @r.post("/api/activity/revoke",dependencies=[Depends(mutation)])
-    def revoke():put("overlay_hash","");return {"revoked":True}
     @r.post("/api/activity/test",dependencies=[Depends(mutation)])
     def test():
-        emit("test:"+secrets.token_hex(16),"twitch","follow","Bootneck test","Test alert")
+        emit("test:"+secrets.token_hex(16),"twitch","follow","Bootneck test","Test notification — not a real follower")
         return {"sent":True}
-    @r.get("/alerts/overlay",response_class=HTMLResponse)
-    def overlay():return HTMLResponse(Path(__file__).with_name("overlay.html").read_text(),headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer"})
-    @r.get("/api/alerts/overlay")
-    def overlay_events(request:Request,after:int=0,initial:bool=False):
-        check(request.headers.get("x-alert-token"))
-        rows=events(after)
-        return JSONResponse({"events":[] if initial else rows,"cursor":rows[-1]["seq"] if rows else after,"settings":settings()},headers={"Cache-Control":"no-store"})
     return r
