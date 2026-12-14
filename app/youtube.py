@@ -45,6 +45,11 @@ def exchange(data):
     return request_json("https://oauth2.googleapis.com/token", {**data,"client_id":c["client_id"],"client_secret":c["client_secret"]})
 
 def save(data):
+    selected=accounts.yt_context.get()
+    if selected is not None:
+        if accounts.identity('youtube',data)!=selected:raise HTTPException(409,'Account context mismatch')
+        accounts.remember('youtube',data)
+        return
     fd,name=tempfile.mkstemp(dir=TOKEN.parent)
     try:
         with os.fdopen(fd,"wb") as f:
@@ -55,6 +60,8 @@ def save(data):
             os.unlink(name)
 
 def load():
+    selected=accounts.yt_context.get()
+    if selected is not None:return accounts.get('youtube',selected)['token']
     return json.loads(cipher().decrypt(TOKEN.read_bytes())) if TOKEN.exists() else {}
 
 def access_token():
