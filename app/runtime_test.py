@@ -230,4 +230,41 @@ class AccountTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(HTTPException):accounts.ensure_idle()
         accounts.ensure_idle()
 
+class ProfileAccountTests(unittest.IsolatedAsyncioTestCase):
+    asyncSetUp=AccountTests.asyncSetUp
+    async def test_profile_switches_both_accounts(self):
+        from . import accounts,youtube,twitch,profiles,connections
+        youtube.save({"channel":{"id":"A","title":"Tactical"}})
+        twitch.save({"user_id":"1","login":"tactical"})
+        accounts.remember("youtube",{"channel":{"id":"B","title":"Farmer"}})
+        accounts.remember("twitch",{"user_id":"2","login":"farmer"},{"key":"farm-key","url":connections.URLS["twitch"],"bitrate":6000,"auto":False})
+        p=profiles.Profile(name="Farmer Marine",destinations=["youtube","twitch"],youtube_channel_id="B",twitch_account_id="2",accent="green")
+        result=profiles.apply_profile(p)
+        self.assertEqual(result["youtube"]["id"],"B")
+        self.assertEqual(result["twitch"]["id"],"2")
+        self.assertEqual(youtube.load()["channel"]["id"],"B")
+        self.assertEqual(twitch.load()["user_id"],"2")
+        self.assertEqual(connections.get("twitch")["key"],"farm-key")
+        self.assertIsNone(m.managed_destinations)
+        self.assertFalse(m.supervisor.tasks)
+    async def test_missing_account_does_not_switch_first_platform(self):
+        from . import accounts,youtube,twitch,profiles
+        youtube.save({"channel":{"id":"A","title":"Tactical"}})
+        twitch.save({"user_id":"1","login":"tactical"})
+        accounts.remember("youtube",{"channel":{"id":"B","title":"Farmer"}})
+        p=profiles.Profile(name="Missing Twitch",destinations=["youtube","twitch"],youtube_channel_id="B",twitch_account_id="missing")
+        with self.assertRaises(HTTPException):profiles.apply_profile(p)
+        self.assertEqual(youtube.load()["channel"]["id"],"A")
+        self.assertEqual(twitch.load()["user_id"],"1")
+    async def test_legacy_profile_requires_explicit_binding(self):
+        from . import profiles
+        p=profiles.Profile(name="Legacy",destinations=["twitch"])
+        with self.assertRaises(HTTPException) as e:profiles.apply_profile(p)
+        self.assertEqual(e.exception.status_code,409)
+    async def test_profile_cannot_switch_armed_session(self):
+        from . import profiles
+        p=profiles.Profile(name="Blocked",destinations=["youtube"],youtube_channel_id="A")
+        with patch.object(m,"managed_destinations",["youtube"]):
+            with self.assertRaises(HTTPException):profiles.apply_profile(p)
+
 if __name__=="__main__":unittest.main(verbosity=2)
