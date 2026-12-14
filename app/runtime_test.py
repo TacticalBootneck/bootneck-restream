@@ -178,4 +178,56 @@ class V21Tests(unittest.TestCase):
         chat.collect_live=lambda:True
         self.assertTrue(chat.interested())
 
+class AccountTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from . import accounts,youtube,twitch,connections
+        self.tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root=Path(self.tmp.name)
+        for p in (patch.object(accounts,"FILE",root/"accounts.enc"),patch.object(connections,"ROOT",root),patch.object(youtube,"TOKEN",root/"youtube.enc"),patch.object(twitch,"TOKEN",root/"twitch.enc"),patch.object(m,"managed_destinations",None),patch.object(m,"managed_event",None),patch.object(m,"managed_lock",asyncio.Lock()),patch.object(m,"supervisor",m.Supervisor()),patch.object(m,"read_source",return_value={"ready":False})):
+            p.start();self.addCleanup(p.stop)
+    async def test_switch_keeps_keys_separate(self):
+        from . import accounts,youtube,connections
+        a={"channel":{"id":"A","title":"Tactical"},"access_token":"secret-a"}
+        b={"channel":{"id":"B","title":"Farm"},"access_token":"secret-b"}
+        youtube.save(a)
+        connections.save({"youtube":{"key":"key-a","url":connections.URLS["youtube"],"bitrate":6000,"auto":False}})
+        accounts.install("youtube",b)
+        self.assertEqual(youtube.load()["channel"]["id"],"B")
+        self.assertEqual(connections.get("youtube")["key"],"")
+        await m.update_connection("youtube",m.Connection(account_id="B",key="key-b",url=connections.URLS["youtube"]))
+        accounts.install("youtube",accounts.get("youtube","A")["token"])
+        self.assertEqual(connections.get("youtube")["key"],"key-a")
+        self.assertEqual(accounts.get("youtube","B")["connection"]["key"],"key-b")
+        self.assertNotIn(b"secret-a",accounts.FILE.read_bytes())
+        self.assertNotIn("token",accounts.listing("youtube","A")[0])
+    async def test_twitch_separate_keys(self):
+        from . import accounts,twitch,connections
+        a={"user_id":"123","login":"tactical","access_token":"a"}
+        b={"user_id":"456","login":"farm","access_token":"b"}
+        twitch.save(a)
+        connections.save({"twitch":{"key":"twitch-a","url":connections.URLS["twitch"],"bitrate":6000,"auto":False}})
+        accounts.install("twitch",b)
+        self.assertEqual(connections.get("twitch")["key"],"")
+        await m.update_connection("twitch",m.Connection(account_id="456",key="twitch-b",url=connections.URLS["twitch"]))
+        accounts.install("twitch",accounts.get("twitch","123")["token"])
+        self.assertEqual(connections.get("twitch")["key"],"twitch-a")
+        self.assertEqual(accounts.get("twitch","456")["connection"]["key"],"twitch-b")
+    async def test_stale_key_edit_rejected(self):
+        from . import youtube,connections
+        youtube.save({"channel":{"id":"B","title":"Farm"}})
+        with self.assertRaises(HTTPException) as e:
+            await m.update_connection("youtube",m.Connection(account_id="A",key="wrong",url=connections.URLS["youtube"]))
+        self.assertEqual(e.exception.status_code,409)
+        self.assertEqual(connections.get("youtube")["key"],"")
+    async def test_account_mutations_require_idle(self):
+        from . import accounts
+        with patch.object(m,"managed_destinations",["youtube"]):
+            with self.assertRaises(HTTPException):accounts.ensure_idle()
+        with patch.object(m,"read_source",return_value={"ready":True}):
+            with self.assertRaises(HTTPException):accounts.ensure_idle()
+        with patch.object(m,"read_source",return_value=None):
+            with self.assertRaises(HTTPException):accounts.ensure_idle()
+        accounts.ensure_idle()
+
 if __name__=="__main__":unittest.main(verbosity=2)
