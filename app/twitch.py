@@ -108,10 +108,12 @@ def ingest_alert(packet,kind,e):
     elif kind=="channel.raid":k,detail="raid",str(e.get("viewers",0))+" viewers";name=e.get("from_broadcaster_user_name") or "Unknown"
     else:return
     t=datetime.fromisoformat(packet["metadata"]["message_timestamp"].replace("Z","+00:00")).timestamp()
-    activity.emit("tw:"+packet["metadata"]["message_id"],"twitch",k,name,detail,t)
+    activity.emit("tw:"+packet["metadata"]["message_id"],"twitch",k,name,detail,t,account_id=str(e.get("broadcaster_user_id") or e.get("to_broadcaster_user_id") or ""))
 
 def ingest(packet):
     p=packet["payload"]; e=p["event"]; kind=p["subscription"]["type"]
+    aid=str(e.get("broadcaster_user_id") or e.get("to_broadcaster_user_id") or "")
+    if aid and aid!=str(load().get("user_id") or ""):return
     if not kind.startswith("channel.chat."):
         try: ingest_alert(packet,kind,e)
         except Exception: pass
@@ -125,7 +127,7 @@ def ingest(packet):
             return
         badges=[{"broadcaster":"Owner","moderator":"Mod","subscriber":"Subscriber","vip":"VIP","founder":"Founder"}.get(b["set_id"],b["set_id"]) for b in e.get("badges",[])]
         bits=(e.get("cheer") or {}).get("bits")
-        messages[e["message_id"]]={"id":e["message_id"],"platform":"Twitch","author":e.get("chatter_user_name","Twitch"),"author_id":e.get("chatter_user_id"),"text":e.get("message",{}).get("text",""),"time":packet["metadata"]["message_timestamp"],"badges":badges,"paid":str(bits)+" Bits" if bits else None}
+        messages[e["message_id"]]={"id":e["message_id"],"platform":"Twitch","account_id":aid,"author":e.get("chatter_user_name","Twitch"),"author_id":e.get("chatter_user_id"),"text":e.get("message",{}).get("text",""),"time":packet["metadata"]["message_timestamp"],"badges":badges,"paid":str(bits)+" Bits" if bits else None}
         while len(messages)>200: messages.pop(next(iter(messages)))
 
 def snapshot():
@@ -136,15 +138,17 @@ async def worker():
     while True:
         ws=None
         try:
+            g=generation
             d=await asyncio.to_thread(validate)
+            if g!=generation:continue
             if not d:
                 status="Not connected"; await asyncio.sleep(5); continue
-            g=generation
             status="Connecting"
             ws=await connect("wss://eventsub.wss.twitch.tv/ws",ping_interval=None,open_timeout=10)
             welcome=json.loads(await asyncio.wait_for(ws.recv(),10))
             session=welcome["payload"]["session"]
             await asyncio.to_thread(subscribe,session["id"],d)
+            if g!=generation:continue
             status="Connected"
             checked=time.monotonic(); last=time.monotonic()
             timeout=session.get("keepalive_timeout_seconds",30)+5
@@ -176,7 +180,7 @@ async def worker():
                     await ws.close(); ws=new; last=time.monotonic()
         except asyncio.CancelledError: raise
         except Exception:
-            status="Disconnected; retrying"
+            if g==generation:status="Disconnected; retrying"
         finally:
             if ws is not None: await ws.close()
         await asyncio.sleep(5)
