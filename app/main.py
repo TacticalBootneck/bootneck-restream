@@ -329,37 +329,32 @@ async def automatic_end():
         await multi_outputs.stop_observers()
         if managed_destinations is None: return
         if managed_phase=="armed": return
-        try:
-            if managed_event:
-                deadline=time.monotonic()+65
-                while True:
-                    def finish():
-                        with LOCK:
-                            try: event=summary(owned(managed_event))
-                            except HTTPException as exc:
-                                if exc.status_code==404: return {"state":"missing"}
-                                raise
-                            if event["state"] in ("live","testing"):
-                                return transition(managed_event,"complete")
-                            return event
-                    event=await asyncio.to_thread(finish)
-                    managed_details=event
-                    if event["state"] in ("complete","missing","revoked","created","ready"):
-                        break
-                    if time.monotonic()>=deadline:
-                        raise HTTPException(409,"YouTube end status not confirmed. Use End broadcast or check Studio.")
-                    await asyncio.sleep(3)
-            for row in managed_extra:
-                deadline=time.monotonic()+65
-                while True:
-                    event=await asyncio.to_thread(multi_outputs.finish,row)
-                    row["event"]=event
-                    if event["state"] in ("complete","missing","revoked","created","ready"):break
-                    if time.monotonic()>=deadline:raise HTTPException(409,"Additional YouTube event end not confirmed")
-                    await asyncio.sleep(3)
-            clear_managed_state()
-        except Exception as exc:
-            await block_managed(exc)
+        failures=[]
+        async def finish_one(fn,label):
+            deadline=time.monotonic()+65
+            while True:
+                event=await asyncio.to_thread(fn)
+                if event["state"] in ("complete","missing","revoked","created","ready"):return event
+                if time.monotonic()>=deadline:raise HTTPException(409,label+" end status not confirmed")
+                await asyncio.sleep(3)
+        if managed_event:
+            def finish_primary():
+                with LOCK:
+                    try:event=summary(owned(managed_event))
+                    except HTTPException as exc:
+                        if exc.status_code==404:return {"state":"missing"}
+                        raise
+                    if event["state"] in ("live","testing"):return transition(managed_event,"complete")
+                    return event
+            try:managed_details=await finish_one(finish_primary,"Primary YouTube")
+            except Exception:failures.append("Primary YouTube")
+        for row in managed_extra:
+            try:row["event"]=await finish_one(lambda row=row:multi_outputs.finish(row),row["channel_name"])
+            except Exception:failures.append(row["channel_name"])
+        if failures:
+            await block_managed(HTTPException(409,"End not confirmed for "+", ".join(failures)+". Retry ending or check Studio."))
+        else:clear_managed_state()
+
 
 async def watch_source():
     previous=None
