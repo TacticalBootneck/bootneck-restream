@@ -8,7 +8,7 @@ from .broadcasts import api
 from .youtube import LOCK, load, access_token
 from . import twitch, yt_wire_pb2 as wire
 from .viewer_stats import viewer_stats
-from . import activity
+from . import activity, accounts
 
 def timestamp(m):
     try: return datetime.fromisoformat(m.get("time","").replace("Z","+00:00")).timestamp()
@@ -43,11 +43,31 @@ class Chat:
     def read(self):
         self.last_view=time.monotonic()
         tw_status,tw_messages=twitch.snapshot()
-        try: alerts=activity.chat_entries()
+        from . import main
+        # Only the prepared destinations are visible during a managed session.
+        enabled=main.managed_destinations
+        chosen={}
+        for p in ("youtube","twitch"):
+            if enabled is not None and p not in enabled:continue
+            token=accounts.provider(p).load()
+            aid=accounts.identity(p,token)
+            if aid:chosen[p]={"id":aid,"name":accounts.label(p,token)}
+        selected={p:v["id"] for p,v in chosen.items()}
+        try: alerts=activity.chat_entries(selected)
         except Exception: alerts=[]
-        merged={ (m["platform"],m["id"]):m for m in list(self.messages.values())+tw_messages+alerts }
-        return {"youtube":self.display_status(),"twitch":tw_status,"audience":viewer_stats.snapshot(),"messages":sorted(merged.values(),key=timestamp)[-400:]}
-    def apply(self, items):
+        messages=[]
+        for m in list(self.messages.values())+tw_messages+alerts:
+            p=m["platform"].lower()
+            if m.get("account_id") and selected.get(p)==m["account_id"]:
+                messages.append({**m,"channel_name":chosen[p]["name"]})
+        merged={(m["platform"],m["account_id"],m["id"]):m for m in messages}
+        stats=viewer_stats.snapshot()
+        for p in ("youtube","twitch"):
+            if p not in chosen or (stats[p].get("account_id") and stats[p]["account_id"]!=selected[p]):
+                stats[p]={"status":"waiting","viewers":None,"views":None}
+        return {"youtube":self.display_status() if "youtube" in chosen else "Not selected","twitch":tw_status if "twitch" in chosen else "Not selected","accounts":chosen,"audience":stats,"messages":sorted(merged.values(),key=timestamp)[-400:]}
+    def apply(self, items, account_id=None):
+        account_id=account_id or self.channel or ""
         for item in items:
             s=item.get("snippet",{}); a=item.get("authorDetails",{}); kind=s.get("type")
             if kind in ("messageDeletedEvent","tombstone"):
@@ -63,13 +83,13 @@ class Chat:
                     t=datetime.fromisoformat(s["publishedAt"].replace("Z","+00:00")).timestamp()
                     paid=s.get("superChatDetails") or s.get("superStickerDetails") or {}
                     detail=" · ".join(dict.fromkeys(x for x in (paid.get("amountDisplayString"),s.get("displayMessage")) if x))
-                    activity.emit("yt:"+item["id"],"youtube",kinds[kind],a.get("displayName"),detail,t)
+                    activity.emit("yt:"+item["id"],"youtube",kinds[kind],a.get("displayName"),detail,t,account_id=account_id)
 
                 except Exception: pass
             if not s.get("displayMessage"): continue
             badges=[label for field,label in (("isChatOwner","Owner"),("isChatModerator","Mod"),("isChatSponsor","Member"),("isVerified","Verified")) if a.get(field)]
             paid=s.get("superChatDetails",s.get("superStickerDetails",{})).get("amountDisplayString")
-            self.messages[item["id"]]={"id":item["id"],"platform":"YouTube","author":a.get("displayName") or "YouTube","author_id":a.get("channelId"),"text":s["displayMessage"],"time":s.get("publishedAt"),"badges":badges,"paid":paid}
+            self.messages[item["id"]]={"id":item["id"],"platform":"YouTube","account_id":account_id,"author":a.get("displayName") or "YouTube","author_id":a.get("channelId"),"text":s["displayMessage"],"time":s.get("publishedAt"),"badges":badges,"paid":paid}
         while len(self.messages)>200: self.messages.pop(next(iter(self.messages)))
     def discover(self):
         with LOCK:
@@ -81,7 +101,9 @@ class Chat:
     def credentials(self):
         with LOCK: return load().get("channel",{}).get("id"),access_token()
     async def stream(self):
+        generation=accounts.generations["youtube"]
         channel,token=await asyncio.to_thread(self.credentials)
+        if generation!=accounts.generations["youtube"]:return
         if channel!=self.channel: return
         async with grpc.aio.secure_channel("dns:///youtube.googleapis.com:443",grpc.ssl_channel_credentials()) as conn:
             rpc=conn.unary_stream("/youtube.api.v3.V3DataLiveChatMessageService/StreamList",request_serializer=wire.Request.SerializeToString,response_deserializer=wire.Response.FromString)
@@ -100,6 +122,7 @@ class Chat:
                         response=task.result()
                     finally:
                         if not task.done(): task.cancel(); await asyncio.gather(task,return_exceptions=True)
+                    if generation!=accounts.generations["youtube"] or channel!=self.channel:return
                     if response is grpc.aio.EOF: return
                     self.healthy("streaming")
                     if response.next_page_token: self.page=response.next_page_token
@@ -108,7 +131,7 @@ class Chat:
                         s=x.snippet; a=x.author_details
                         if s.type==4: self.chat_id=None; self.messages.clear(); return
                         items.append({"id":x.id,"snippet":{"type":{2:"tombstone",10:"userBannedEvent",7:"newSponsorEvent",15:"superChatEvent",16:"superStickerEvent",17:"memberMilestoneChatEvent",18:"membershipGiftingEvent"}.get(s.type,"message"),"displayMessage":s.display_message,"publishedAt":s.published_at,"userBannedDetails":{"bannedUserDetails":{"channelId":s.user_banned_details.banned_user_details.channel_id}},"superChatDetails":{"amountDisplayString":s.super_chat_details.amount_display_string or s.super_sticker_details.amount_display_string}},"authorDetails":{"displayName":a.display_name,"channelId":a.channel_id or s.author_channel_id,"isChatOwner":a.is_chat_owner,"isChatModerator":a.is_chat_moderator,"isChatSponsor":a.is_chat_sponsor,"isVerified":a.is_verified}})
-                    self.apply(items)
+                    self.apply(items,channel)
                     if response.offline_at: self.chat_id=None; self.messages.clear(); return
             finally: call.cancel()
     async def worker(self):
@@ -118,7 +141,9 @@ class Chat:
             try:
                 if not self.interested():
                     self.reset(); await asyncio.sleep(2); continue
+                generation=accounts.generations["youtube"]
                 channel,cid=await asyncio.to_thread(self.discover)
+                if generation!=accounts.generations["youtube"]:continue
                 if channel!=self.channel or cid!=self.chat_id:
                     self.reset(); self.channel=channel; self.chat_id=cid
                 if not cid:
@@ -130,6 +155,7 @@ class Chat:
                     try:
                         started=time.monotonic()
                         await self.stream()
+                        if generation!=accounts.generations["youtube"]:continue
                         if self.chat_id and self.interested() and time.monotonic()-started<10:
                             short_ends+=1
                         else: short_ends=0
@@ -153,8 +179,9 @@ class Chat:
                 params={"liveChatId":cid,"part":"id,snippet,authorDetails","maxResults":200}
                 if self.page: params["pageToken"]=self.page
                 result=await asyncio.to_thread(api,"liveChat/messages",params)
+                if generation!=accounts.generations["youtube"]:continue
                 self.page=result.get("nextPageToken")
-                self.apply(result.get("items",[]))
+                self.apply(result.get("items",[]),channel)
                 self.healthy("polling fallback")
                 if result.get("offlineAt"): self.reset()
                 await asyncio.sleep(max(15,result.get("pollingIntervalMillis",15000)/1000))
