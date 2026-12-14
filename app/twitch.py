@@ -5,6 +5,7 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse
 from .connections import cipher
+from . import accounts
 from . import activity
 from datetime import datetime
 from websockets.asyncio.client import connect
@@ -157,7 +158,7 @@ async def worker():
                     continue
                 last=time.monotonic()
                 kind=packet["metadata"]["message_type"]
-                if kind=="notification": ingest(packet)
+                if kind=="notification" and g==generation: ingest(packet)
                 elif kind=="revocation":
                     revoked=packet.get("payload",{}).get("subscription",{}).get("type","")
                     if revoked.startswith("channel.chat."): raise RuntimeError("Chat subscription revoked")
@@ -190,19 +191,25 @@ def router(authenticate,mutation):
             pending.clear(); pending[state]=time.monotonic()+600
         return {"url":"https://id.twitch.tv/oauth2/authorize?"+urllib.parse.urlencode({"client_id":cid,"redirect_uri":CALLBACK,"response_type":"code","scope":" ".join([SCOPE,*sorted(WRITE_SCOPES|ALERT_SCOPES)]),"state":state,"force_verify":"true"})}
     @r.get("/auth/twitch/callback")
-    def callback(request:Request,user=Depends(authenticate)):
-        global generation
-        q=request.query_params
-        with LOCK:
-            if pending.pop(q.get("state",""),0)<time.monotonic() or not q.get("code"):
-                raise HTTPException(400,"Invalid or expired authorization")
-            d=exchange({"grant_type":"authorization_code","code":q["code"],"redirect_uri":CALLBACK})
-            v=req("https://id.twitch.tv/oauth2/validate",token=d["access_token"])
-            if SCOPE not in v.get("scopes",[]) or v.get("client_id")!=config()[0] or not v.get("user_id"):
-                raise HTTPException(400,"Invalid Twitch authorization")
-            d.update(scope=v["scopes"],user_id=v["user_id"],login=v["login"],expires_at=time.time()+d["expires_in"])
-            save(d); generation+=1; messages.clear()
-        return RedirectResponse("/#settings",status_code=303,headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer"})
+    async def callback(request:Request,user=Depends(authenticate)):
+        from . import main
+        import asyncio
+        def complete():
+            global generation
+            q=request.query_params
+            with LOCK:
+                if pending.pop(q.get("state",""),0)<time.monotonic() or not q.get("code"):
+                    raise HTTPException(400,"Invalid or expired authorization")
+                d=exchange({"grant_type":"authorization_code","code":q["code"],"redirect_uri":CALLBACK})
+                v=req("https://id.twitch.tv/oauth2/validate",token=d["access_token"])
+                if SCOPE not in v.get("scopes",[]) or v.get("client_id")!=config()[0] or not v.get("user_id"):
+                    raise HTTPException(400,"Invalid Twitch authorization")
+                d.update(scope=v["scopes"],user_id=v["user_id"],login=v["login"],expires_at=time.time()+d["expires_in"])
+                accounts.install('twitch',d)
+            return RedirectResponse("/#settings",status_code=303,headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer"})
+        async with main.managed_lock:
+            await asyncio.to_thread(accounts.ensure_idle)
+            return await asyncio.to_thread(complete)
     @r.get("/api/twitch/account")
     def account(user=Depends(authenticate)):
         with LOCK:
@@ -210,11 +217,5 @@ def router(authenticate,mutation):
             return {"connected":bool(d),"login":d.get("login"),"status":status,"write_enabled":WRITE_SCOPES.issubset(d.get("scope",[])),"alerts_enabled":ALERT_SCOPES.issubset(d.get("scope",[])),"alert_status":dict(alert_status)}
     @r.post("/api/twitch/disconnect",dependencies=[Depends(mutation)])
     def disconnect():
-        global generation,status
-        with LOCK:
-            d=load()
-            if d:
-                req("https://id.twitch.tv/oauth2/revoke",{"client_id":config()[0],"token":d["access_token"]},form=True)
-            TOKEN.unlink(missing_ok=True); generation+=1; messages.clear(); pending.clear(); status="Not connected"
-        return {"disconnected":True}
+        raise HTTPException(409,"Use account management to switch or remove saved accounts")
     return r
