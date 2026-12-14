@@ -15,7 +15,7 @@ class TwitchMetadata(BaseModel):
     tags:list[str]=Field(max_length=10)
 
 class ChatMessage(BaseModel):
-    destination:Literal["youtube","twitch","both"]
+    destination:str=Field(min_length=1,max_length=140)
     text:str=Field(min_length=1,max_length=500)
     account_ids:dict[str,str]=Field(default_factory=dict)
 
@@ -37,12 +37,30 @@ def send(item):
     global last_sent
     msg=item.text.strip()
     if not msg: raise HTTPException(400,"Enter a message")
-    if item.destination in ("youtube","both") and len(msg)>200:
+    if item.destination not in ("youtube","twitch","both") and not item.destination.startswith("youtube:"):
+        raise HTTPException(400,"Unknown reply destination")
+    if item.destination!="twitch" and len(msg)>200:
         raise HTTPException(400,"YouTube messages must be 200 characters or fewer")
     with SEND_LOCK:
         if time.monotonic()-last_sent<2: raise HTTPException(429,"Wait two seconds before sending again")
         last_sent=time.monotonic()
         results={}
+        if item.destination.startswith("youtube:"):
+            from . import main,multi_outputs,broadcasts
+            aid=item.destination.split(":",1)[1]
+            with LOCK:
+                row=next((x for x in main.managed_extra if x["account_id"]==aid),None)
+                if not row or item.account_ids.get(item.destination)!=aid or main.managed_phase!="live":
+                    return {item.destination:{"sent":False,"error":"Additional destination no longer selected or live"}}
+                try:
+                    with accounts.youtube_context(aid):
+                        event=broadcasts.owned(row["video_id"])
+                        cid=event.get("snippet",{}).get("liveChatId")
+                        if not cid or event.get("status",{}).get("lifeCycleStatus")!="live":raise HTTPException(409,"Additional broadcast is not live")
+                        api("liveChat/messages",{"part":"snippet"},"POST",{"snippet":{"liveChatId":cid,"type":"textMessageEvent","textMessageDetails":{"messageText":msg}}})
+                    return {item.destination:{"sent":True}}
+                except HTTPException as e:return {item.destination:{"sent":False,"error":str(e.detail)}}
+                except Exception:return {item.destination:{"sent":False,"error":"Request failed; check channel before retrying"}}
         for platform in ("youtube","twitch"):
             if item.destination not in (platform,"both"): continue
             try:
@@ -53,7 +71,11 @@ def send(item):
                     with LOCK:
                         actual=accounts.identity("youtube",youtube.load())
                         if not actual or item.account_ids.get("youtube")!=actual:raise HTTPException(409,"YouTube account changed; refresh chat before sending")
-                        _,cid=chat.discover()
+                        if main.managed_event:
+                            from . import broadcasts
+                            event=broadcasts.owned(main.managed_event)
+                            cid=event.get("snippet",{}).get("liveChatId") if event.get("status",{}).get("lifeCycleStatus")=="live" else None
+                        else: _,cid=chat.discover()
                         if not cid: raise HTTPException(409,"No single active YouTube chat")
                         api("liveChat/messages",{"part":"snippet"},"POST",{"snippet":{"liveChatId":cid,"type":"textMessageEvent","textMessageDetails":{"messageText":msg}}})
                 else:
