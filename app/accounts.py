@@ -7,6 +7,7 @@ from fastapi import HTTPException
 from . import connections
 FILE=Path("/data/accounts-v23.enc")
 LOCK=threading.RLock()
+generations={"youtube":0,"twitch":0}
 
 def load():
     return json.loads(connections.cipher().decrypt(FILE.read_bytes())) if FILE.exists() else {"youtube":{},"twitch":{}}
@@ -109,6 +110,7 @@ def install(platform,token):
     # Preserve the current channel's settings on OAuth reconnect.
     if old_id==new_id:cfg=active_config(platform)
     remember(platform,token,cfg)
+    generations[platform]+=1
     # Clear the previous stream key BEFORE installing the new token.
     all_cfg=connections.load()
     all_cfg[platform]=default_connection(platform)
