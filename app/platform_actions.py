@@ -3,7 +3,7 @@ import threading,time
 from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
-from . import twitch
+from . import twitch, accounts, youtube
 from .broadcasts import api
 from .youtube import LOCK
 from .livechat import chat
@@ -17,6 +17,7 @@ class TwitchMetadata(BaseModel):
 class ChatMessage(BaseModel):
     destination:Literal["youtube","twitch","both"]
     text:str=Field(min_length=1,max_length=500)
+    account_ids:dict[str,str]=Field(default_factory=dict)
 
 def tw_request(path,params=None,body=None,method=None,scope=None):
     with twitch.LOCK:
@@ -45,13 +46,21 @@ def send(item):
         for platform in ("youtube","twitch"):
             if item.destination not in (platform,"both"): continue
             try:
+                from . import main
+                if main.managed_destinations is not None and platform not in main.managed_destinations:
+                    raise HTTPException(409,"Destination not selected")
                 if platform=="youtube":
                     with LOCK:
+                        actual=accounts.identity("youtube",youtube.load())
+                        if not actual or item.account_ids.get("youtube")!=actual:raise HTTPException(409,"YouTube account changed; refresh chat before sending")
                         _,cid=chat.discover()
                         if not cid: raise HTTPException(409,"No single active YouTube chat")
                         api("liveChat/messages",{"part":"snippet"},"POST",{"snippet":{"liveChatId":cid,"type":"textMessageEvent","textMessageDetails":{"messageText":msg}}})
                 else:
-                    result=tw_request("chat/messages",body={"message":msg},method="POST",scope="user:write:chat")
+                    with twitch.LOCK:
+                        actual=accounts.identity("twitch",twitch.load())
+                        if not actual or item.account_ids.get("twitch")!=actual:raise HTTPException(409,"Twitch account changed; refresh chat before sending")
+                        result=tw_request("chat/messages",body={"message":msg},method="POST",scope="user:write:chat")
                     row=result.get("data",[{}])[0]
                     if not row.get("is_sent"): raise HTTPException(400,"Twitch did not accept the message")
                 results[platform]={"sent":True}
