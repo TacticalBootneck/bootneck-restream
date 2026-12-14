@@ -31,25 +31,32 @@ class Supervisor:
         self.states = {}
         self.lock = asyncio.Lock()
 
-    async def start(self, platform, quality, bitrate=6000, credentials=None):
+    async def start(self, platform, quality, bitrate=6000, credentials=None, worker_id=None, retry_guard=None):
+        worker_id=worker_id or platform
         if platform != "youtube" and os.getenv("ALLOW_CPU_TRANSCODE") != "1":
             raise ValueError("CPU transcoding disabled until server benchmark passes")
         credentials = credentials or {"url":os.getenv(platform.upper()+"_URL", ""), "key":os.getenv(platform.upper()+"_KEY", "")}
         args = command(platform, quality, credentials["url"], credentials["key"], bitrate)
         async with self.lock:
-            if platform != "youtube" and any(p != "youtube" and not t.done() for p,t in self.tasks.items()):
+            if platform != "youtube" and any(p != "youtube" and not p.startswith("youtube:") and not t.done() for p,t in self.tasks.items()):
                 raise ValueError("Only one CPU encoding worker allowed pending benchmark")
-            if platform in self.tasks and not self.tasks[platform].done():
+            if worker_id in self.tasks and not self.tasks[worker_id].done():
                 raise ValueError("Destination already running")
-            self.states[platform] = {"state": "waiting", "source": quality}
-            self.tasks[platform] = asyncio.create_task(self.run(platform, quality, args))
+            self.states[worker_id] = {"state": "waiting", "source": quality}
+            self.tasks[worker_id] = asyncio.create_task(self.run(worker_id, quality, args,retry_guard))
 
-    async def run(self, platform, quality, args):
+    async def run(self, platform, quality, args,retry_guard=None):
         delay = 2
         try:
             while True:
                 proc = None
                 try:
+                    if retry_guard is not None:
+                        try: await asyncio.to_thread(retry_guard)
+                        except Exception:
+                            self.states[platform]={"state":"retry blocked — route not verified","source":quality}
+                            await asyncio.sleep(15)
+                            continue
                     self.states[platform] = {"state": "connecting", "source": quality}
                     proc = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
                     self.states[platform] = {"state": "worker running (not confirmed live)", "source": quality}
