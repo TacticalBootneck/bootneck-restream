@@ -24,7 +24,7 @@ def poll():
             if not name:continue
             try:t=datetime.fromisoformat(sn["publishedAt"].replace("Z","+00:00")).timestamp()
             except (KeyError,ValueError,TypeError):continue
-            activity.emit("ys:"+channel+":"+sid,"youtube","youtube_subscribe",name,"Public subscription",t)
+            activity.emit("ys:"+channel+":"+sid,"youtube","youtube_subscribe",name,"Public subscription",t,account_id=channel)
     activity.put(key,list(dict.fromkeys(current+(prior or [])))[:1000])
     return "Public subscriber monitoring active"
 
