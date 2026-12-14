@@ -148,8 +148,10 @@ class V21Tests(unittest.TestCase):
         from datetime import datetime,timezone
         chat=Chat()
         item={"id":"paid-id","snippet":{"type":"superChatEvent","publishedAt":datetime.now(timezone.utc).isoformat(),"displayMessage":"Excellent","superChatDetails":{"amountDisplayString":"£10.00"}},"authorDetails":{"displayName":"Example"}}
-        chat.apply([item,item])
-        rows=[x for x in chat.read()["messages"] if x["id"]=="paid-id"]
+        from . import youtube,twitch
+        chat.apply([item,item],account_id="A")
+        with patch.object(youtube,"load",return_value={"channel":{"id":"A","title":"Tactical"}}),patch.object(twitch,"load",return_value={}),patch.object(m,"managed_destinations",None):
+            rows=[x for x in chat.read()["messages"] if x["id"]=="paid-id"]
         self.assertEqual(len(rows),1)
         self.assertEqual(rows[0]["activity"],"Super Chat")
         self.assertIn("£10.00",rows[0]["text"])
@@ -266,5 +268,52 @@ class ProfileAccountTests(unittest.IsolatedAsyncioTestCase):
         p=profiles.Profile(name="Blocked",destinations=["youtube"],youtube_channel_id="A")
         with patch.object(m,"managed_destinations",["youtube"]):
             with self.assertRaises(HTTPException):profiles.apply_profile(p)
+
+class ChannelChatTests(unittest.TestCase):
+    def setUp(self):
+        from . import activity
+        self.tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        p=patch.object(activity,"DB",Path(self.tmp.name)/"activity.sqlite")
+        p.start();self.addCleanup(p.stop)
+    def test_notifications_are_account_scoped(self):
+        from . import activity
+        activity.emit("a","youtube","super_chat","Tactical fan",account_id="A")
+        activity.emit("b","youtube","super_chat","Farmer fan",account_id="B")
+        activity.emit("legacy","youtube","super_chat","Unknown")
+        self.assertEqual([x["author"] for x in activity.chat_entries({"youtube":"B"})],["Farmer fan"])
+        self.assertEqual(len(activity.events()),3)
+    def test_chat_and_stats_follow_account(self):
+        from . import youtube,twitch,activity
+        from .livechat import Chat
+        from .viewer_stats import viewer_stats
+        chat=Chat()
+        chat.messages={"old":{"id":"old","platform":"YouTube","account_id":"A","author":"Old","time":""},"new":{"id":"new","platform":"YouTube","account_id":"B","author":"New","time":""}}
+        activity.emit("old-event","youtube","member","Old fan",account_id="A")
+        activity.emit("new-event","youtube","member","New fan",account_id="B")
+        with patch.object(youtube,"load",return_value={"channel":{"id":"B","title":"Farmer Marine"}}),patch.object(twitch,"load",return_value={"user_id":"2","login":"farmer"}),patch.object(twitch,"snapshot",return_value=("Connected",[{"id":"tw","platform":"Twitch","account_id":"2","author":"Twitch fan","time":""}])),patch.object(m,"managed_destinations",["youtube"]),patch.object(viewer_stats,"snapshot",return_value={"youtube":{"account_id":"A","viewers":20},"twitch":{"account_id":"2","viewers":8}}):
+            data=chat.read()
+        self.assertEqual({x["author"] for x in data["messages"]},{"New","New fan"})
+        self.assertEqual(data["accounts"]["youtube"]["name"],"Farmer Marine")
+        self.assertIsNone(data["audience"]["youtube"]["viewers"])
+        self.assertIsNone(data["audience"]["twitch"]["viewers"])
+    def test_stale_reply_rejected_without_platform_write(self):
+        from . import platform_actions,youtube
+        with patch.object(youtube,"load",return_value={"channel":{"id":"B"}}),patch.object(platform_actions,"last_sent",-100),patch.object(m,"managed_destinations",["youtube"]),patch.object(platform_actions,"api") as api:
+            result=platform_actions.send(platform_actions.ChatMessage(destination="youtube",text="test",account_ids={"youtube":"A"}))
+        self.assertFalse(result["youtube"]["sent"])
+        api.assert_not_called()
+    def test_unselected_reply_rejected(self):
+        from . import platform_actions
+        with patch.object(platform_actions,"last_sent",-100),patch.object(m,"managed_destinations",["youtube"]),patch.object(platform_actions,"tw_request") as req:
+            result=platform_actions.send(platform_actions.ChatMessage(destination="twitch",text="test",account_ids={"twitch":"2"}))
+        self.assertFalse(result["twitch"]["sent"])
+        req.assert_not_called()
+    def test_twitch_old_broadcaster_packet_ignored(self):
+        from . import twitch,activity
+        from datetime import datetime,timezone
+        packet={"metadata":{"message_id":"old-packet","message_timestamp":datetime.now(timezone.utc).isoformat()},"payload":{"subscription":{"type":"channel.follow"},"event":{"broadcaster_user_id":"1","user_name":"Old fan"}}}
+        with patch.object(twitch,"load",return_value={"user_id":"2"}):twitch.ingest(packet)
+        self.assertEqual(activity.events(),[])
 
 if __name__=="__main__":unittest.main(verbosity=2)
