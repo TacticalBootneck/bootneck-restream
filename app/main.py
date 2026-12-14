@@ -120,7 +120,9 @@ from . import twitch
 app.include_router(twitch.router(authenticate, mutation))
 from . import platform_actions
 app.include_router(platform_actions.router(authenticate, mutation))
-from . import profiles
+from . import profiles, accounts
+from . import youtube
+app.include_router(accounts.router(authenticate,mutation))
 from .telemetry import monitor
 from .viewer_stats import viewer_stats
 app.include_router(profiles.router(authenticate,mutation))
@@ -165,6 +167,7 @@ def chat(user=Depends(authenticate)):
     return Path(__file__).with_name("chat.html").read_text()
 
 class Connection(BaseModel):
+    account_id: str = ""
     key: str = ""
     url: str
     auto: bool = False
@@ -173,11 +176,40 @@ class Connection(BaseModel):
 
 @app.get("/api/connections")
 def connection_list(user=Depends(authenticate)):
-    return {p: {k:v for k,v in connections.get(p).items() if k!="key"} | {"configured":bool(connections.get(p)["key"])} for p in PLATFORMS}
+    result={}
+    for p in PLATFORMS:
+        if p in ("youtube","twitch"):
+            provider=accounts.provider(p)
+            with provider.LOCK:
+                token=provider.load()
+                cfg=connections.get(p)
+                result[p]={k:v for k,v in cfg.items() if k!="key"} | {"configured":bool(cfg["key"]),"account_id":accounts.identity(p,token),"account_name":accounts.label(p,token)}
+        else:
+            cfg=connections.get(p)
+            result[p]={k:v for k,v in cfg.items() if k!="key"} | {"configured":bool(cfg["key"])}
+    return result
 
 @app.post("/api/connections/{platform}", dependencies=[Depends(mutation)])
 async def update_connection(platform: str, item: Connection):
+    async with managed_lock:
+        return await asyncio.to_thread(save_connection,platform,item)
+
+def save_connection(platform: str, item: Connection):
     if platform not in PLATFORMS: raise HTTPException(404)
+    accounts.ensure_idle()
+    if platform in ("youtube","twitch"):
+        provider=accounts.provider(platform)
+        with provider.LOCK:
+            token=provider.load()
+            aid=accounts.identity(platform,token)
+            if not aid or item.account_id!=aid:
+                raise HTTPException(409,"Account changed. Reload Settings and verify the channel before saving.")
+            result=save_connection_config(platform,item)
+            accounts.remember(platform,token,connections.get(platform))
+            return result
+    return save_connection_config(platform,item)
+
+def save_connection_config(platform: str, item: Connection):
     if platform in supervisor.tasks and not supervisor.tasks[platform].done():
         raise HTTPException(409,"Stop destination before editing")
     allowed={"youtube":{"rtmps://a.rtmps.youtube.com:443/live2","rtmps://b.rtmps.youtube.com:443/live2"},"twitch":{"rtmp://live.twitch.tv/app","rtmps://live.twitch.tv/app"},"kick":{connections.URLS["kick"]}}
@@ -186,12 +218,13 @@ async def update_connection(platform: str, item: Connection):
     key="" if item.clear else (item.key or connections.get(platform)["key"])
     if key and (len(key)>512 or not re.fullmatch(r"[A-Za-z0-9_./=-]+",key)):
         raise HTTPException(400,"Invalid stream key format")
-    if item.auto and not key: raise HTTPException(400,"Configure a stream key first")
+    if item.auto: raise HTTPException(400,"Prepare an explicit broadcast instead of enabling legacy auto-start")
     if not 1000<=item.bitrate<=(8000 if platform=="kick" else 6000): raise HTTPException(400,"Invalid bitrate")
     data=connections.load()
     data[platform]={"key":key,"url":item.url,"auto":item.auto,"bitrate":item.bitrate}
     connections.save(data)
     return {"saved":True}
+
 
 source_state={"ready":False,"known":False}
 def read_source():
@@ -368,6 +401,7 @@ def public_terms():
 
 class ManagedSelection(BaseModel):
     video_id: str
+    account_ids: dict[str,str] | None = None
     stream_id: str = ""
     destinations: list[str] | None = None
 
@@ -384,6 +418,13 @@ async def prepare_managed(item:ManagedSelection):
         destinations=item.destinations if item.destinations is not None else ["youtube"]
         if not destinations or any(p not in ("youtube","twitch") for p in destinations):
             raise HTTPException(400,"Select YouTube, Twitch or both")
+        if item.account_ids is not None:
+            for platform in destinations:
+                provider=accounts.provider(platform)
+                with provider.LOCK:
+                    actual=accounts.identity(platform,provider.load())
+                    if not actual or item.account_ids.get(platform)!=actual:
+                        raise HTTPException(409,"Destination account changed. Refresh and select the correct channel again.")
         if any(p in supervisor.tasks for p in PLATFORMS):
             raise HTTPException(409,"Stop existing destination workers first")
         if "twitch" in destinations and not connections.get("twitch")["key"]:
