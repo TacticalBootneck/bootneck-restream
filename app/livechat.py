@@ -52,20 +52,28 @@ class Chat:
             token=accounts.provider(p).load()
             aid=accounts.identity(p,token)
             if aid:chosen[p]={"id":aid,"name":accounts.label(p,token)}
-        selected={p:v["id"] for p,v in chosen.items()}
-        try: alerts=activity.chat_entries(selected)
+        from . import multi_outputs
+        extra={row['account_id']:row for row in main.managed_extra}
+        selected={p:v['id'] for p,v in chosen.items()}
+        selected_yt={row['account_id'] for row in extra.values()}
+        if 'youtube' in selected:selected_yt.add(selected['youtube'])
+        try: alerts=activity.chat_entries({**selected,'youtube':selected_yt})
         except Exception: alerts=[]
         messages=[]
-        for m in list(self.messages.values())+tw_messages+alerts:
+        secondary=[m for aid,reader in multi_outputs.readers.items() if aid in extra for m in reader.messages.values()]
+        for m in list(self.messages.values())+tw_messages+alerts+secondary:
             p=m["platform"].lower()
-            if m.get("account_id") and selected.get(p)==m["account_id"]:
+            aid=m.get("account_id")
+            if p=="youtube" and aid in extra:
+                messages.append({**m,"channel_name":extra[aid]["channel_name"]})
+            elif aid and selected.get(p)==aid:
                 messages.append({**m,"channel_name":chosen[p]["name"]})
         merged={(m["platform"],m["account_id"],m["id"]):m for m in messages}
         stats=viewer_stats.snapshot()
         for p in ("youtube","twitch"):
             if p not in chosen or (stats[p].get("account_id") and stats[p]["account_id"]!=selected[p]):
                 stats[p]={"status":"waiting","viewers":None,"views":None}
-        return {"youtube":self.display_status() if "youtube" in chosen else "Not selected","twitch":tw_status if "twitch" in chosen else "Not selected","accounts":chosen,"audience":stats,"messages":sorted(merged.values(),key=timestamp)[-400:]}
+        return {"extra_youtube":[{"id":aid,"name":row["channel_name"],"event":row["event"],"audience":multi_outputs.stats.get(aid,{}),"chat":multi_outputs.readers[aid].display_status() if aid in multi_outputs.readers else "Waiting"} for aid,row in extra.items()],"youtube":self.display_status() if "youtube" in chosen else "Not selected","twitch":tw_status if "twitch" in chosen else "Not selected","accounts":chosen,"audience":stats,"messages":sorted(merged.values(),key=timestamp)[-400:]}
     def apply(self, items, account_id=None):
         account_id=account_id or self.channel or ""
         for item in items:
