@@ -186,7 +186,7 @@ class AccountTests(unittest.IsolatedAsyncioTestCase):
         self.tmp=tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         root=Path(self.tmp.name)
-        for p in (patch.object(accounts,"FILE",root/"accounts.enc"),patch.object(connections,"ROOT",root),patch.object(youtube,"TOKEN",root/"youtube.enc"),patch.object(twitch,"TOKEN",root/"twitch.enc"),patch.object(m,"managed_destinations",None),patch.object(m,"managed_event",None),patch.object(m,"managed_lock",asyncio.Lock()),patch.object(m,"supervisor",m.Supervisor()),patch.object(m,"read_source",return_value={"ready":False})):
+        for p in (patch.object(accounts,"FILE",root/"accounts.enc"),patch.object(connections,"ROOT",root),patch.object(youtube,"TOKEN",root/"youtube.enc"),patch.object(twitch,"TOKEN",root/"twitch.enc"),patch.object(m,"managed_destinations",None),patch.object(m,"managed_event",None),patch.object(m,"managed_extra",[]),patch.object(m,"managed_phase","idle"),patch.object(m,"managed_error",None),patch.object(m,"managed_details",None),patch.object(m,"managed_lock",asyncio.Lock()),patch.object(m,"supervisor",m.Supervisor()),patch.object(m,"read_source",return_value={"ready":False})):
             p.start();self.addCleanup(p.stop)
     async def test_switch_keeps_keys_separate(self):
         from . import accounts,youtube,connections
@@ -315,5 +315,52 @@ class ChannelChatTests(unittest.TestCase):
         packet={"metadata":{"message_id":"old-packet","message_timestamp":datetime.now(timezone.utc).isoformat()},"payload":{"subscription":{"type":"channel.follow"},"event":{"broadcaster_user_id":"1","user_name":"Old fan"}}}
         with patch.object(twitch,"load",return_value={"user_id":"2"}):twitch.ingest(packet)
         self.assertEqual(activity.events(),[])
+
+class MultiOutputTests(unittest.IsolatedAsyncioTestCase):
+    asyncSetUp=AccountTests.asyncSetUp
+    async def test_secondary_token_context_isolated(self):
+        from . import accounts,youtube,multi_outputs
+        youtube.save({"channel":{"id":"A"},"access_token":"primary"})
+        accounts.remember("youtube",{"channel":{"id":"B"},"access_token":"secondary"})
+        self.assertEqual(multi_outputs.scoped("B",youtube.load)["access_token"],"secondary")
+        self.assertEqual(youtube.load()["access_token"],"primary")
+        with accounts.youtube_context("B"):
+            youtube.save({"channel":{"id":"B"},"access_token":"refreshed"})
+        self.assertEqual(accounts.get("youtube","B")["token"]["access_token"],"refreshed")
+        self.assertEqual(youtube.load()["access_token"],"primary")
+    async def test_duplicate_channel_rejected(self):
+        from . import multi_outputs
+        with self.assertRaises(HTTPException):multi_outputs.prepare(multi_outputs.Target(account_id="A",video_id="abcdefghijk"),"A")
+    async def test_secondary_reply_exact_event(self):
+        from . import platform_actions,broadcasts,accounts
+        row={"account_id":"B","video_id":"abcdefghijk","channel_name":"Farm"}
+        seen=[]
+        def fake_api(*args,**kw):
+            seen.append(accounts.yt_context.get())
+            self.assertEqual(args[3]["snippet"]["liveChatId"],"chat-b")
+        with patch.object(m,"managed_extra",[row]),patch.object(m,"managed_phase","live"),patch.object(platform_actions,"last_sent",-100),patch.object(broadcasts,"owned",return_value={"snippet":{"liveChatId":"chat-b"},"status":{"lifeCycleStatus":"live"}}),patch.object(platform_actions,"api",side_effect=fake_api):
+            result=platform_actions.send(platform_actions.ChatMessage(destination="youtube:B",text="test",account_ids={"youtube:B":"B"}))
+        self.assertTrue(result["youtube:B"]["sent"])
+        self.assertEqual(seen,["B"])
+    async def test_unselected_secondary_reply_rejected(self):
+        from . import platform_actions
+        with patch.object(m,"managed_extra",[]),patch.object(platform_actions,"last_sent",-100),patch.object(platform_actions,"api") as api:
+            result=platform_actions.send(platform_actions.ChatMessage(destination="youtube:B",text="test",account_ids={"youtube:B":"B"}))
+        self.assertFalse(result["youtube:B"]["sent"])
+        api.assert_not_called()
+    async def test_end_attempts_secondary_after_primary_error(self):
+        from . import multi_outputs
+        row={"account_id":"B","video_id":"abcdefghijk","channel_name":"Farm"}
+        with patch.object(m,"managed_destinations",["youtube"]),patch.object(m,"managed_event","abcdefghijk"),patch.object(m,"managed_phase","live"),patch.object(m,"managed_extra",[row]),patch.object(m,"owned",side_effect=HTTPException(502,"Unavailable")),patch.object(m,"persist_managed"),patch.object(multi_outputs,"finish",return_value={"state":"complete"}) as finish:
+            await m.automatic_end()
+            finish.assert_called_once_with(row)
+            self.assertEqual(m.managed_phase,"blocked")
+    async def test_second_channel_verified_before_worker_start(self):
+        from . import multi_outputs
+        row={"account_id":"B","video_id":"abcdefghijk","stream_id":"b","channel_name":"Farm"}
+        with patch.object(m,"managed_destinations",["youtube"]),patch.object(m,"managed_event","abcdefghijk"),patch.object(m,"managed_phase","armed"),patch.object(m,"managed_error",None),patch.object(m,"managed_extra",[row]),patch.object(m,"route_credentials",return_value={"event":{},"key":"a","url":"rtmps://example.invalid/live2"}),patch.object(m,"read_source",return_value={"ready":True}),patch.object(multi_outputs,"credentials",side_effect=HTTPException(409,"Wrong binding")),patch.object(m.supervisor,"start",new_callable=AsyncMock) as start,patch.object(m,"persist_managed"):
+            await m.automatic_begin()
+            start.assert_not_awaited()
+            self.assertEqual(m.managed_phase,"blocked")
 
 if __name__=="__main__":unittest.main(verbosity=2)
