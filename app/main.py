@@ -264,11 +264,14 @@ async def automatic_begin():
                     return
                 extra_credentials=[]
                 for row in managed_extra:
-                    extra_credentials.append((row,await asyncio.to_thread(multi_outputs.credentials,row)))
+                    cred=await asyncio.to_thread(multi_outputs.credentials,row)
+                    if cred["key"]==credentials["key"] or any(cred["key"]==other["key"] for _,other in extra_credentials):
+                        raise HTTPException(409,"YouTube outputs resolved to the same ingest key; no output started")
+                    extra_credentials.append((row,cred))
                 latest=await asyncio.to_thread(read_source)
                 if not latest or not latest.get("ready"):
                     managed_phase="armed";return
-                await supervisor.start("youtube","1440p",6000,credentials)
+                await supervisor.start("youtube","1440p",6000,credentials,retry_guard=lambda:verify_route(managed_event,managed_stream_id,True))
                 for row,cred in extra_credentials:
                     await supervisor.start("youtube","1440p",6000,cred,worker_id=multi_outputs.worker_id(row),retry_guard=lambda row=row:multi_outputs.verify_retry(row))
                 multi_outputs.start_observers(managed_extra)
@@ -448,7 +451,7 @@ async def prepare_managed(item:ManagedSelection):
                     actual=accounts.identity(platform,provider.load())
                     if not actual or item.account_ids.get(platform)!=actual:
                         raise HTTPException(409,"Destination account changed. Refresh and select the correct channel again.")
-        if any(p in supervisor.tasks for p in PLATFORMS):
+        if supervisor.tasks:
             raise HTTPException(409,"Stop existing destination workers first")
         if "twitch" in destinations and not connections.get("twitch")["key"]:
             raise HTTPException(409,"Configure Twitch stream key first")
@@ -519,8 +522,8 @@ async def managed_clear():
                 raise HTTPException(409,"End the broadcast in Studio or use End broadcast")
             await supervisor.stop("youtube")
             managed_event=None
-        for p in ("youtube","twitch"):
-            if p in (managed_destinations or []): await supervisor.stop(p)
+        for p in list(supervisor.tasks): await supervisor.stop(p)
+        await multi_outputs.stop_observers()
         clear_managed_state()
         return {"cleared":True}
 
