@@ -45,3 +45,22 @@ def listing(platform,active):
 def remove(platform,key):
     with LOCK:
         data=load();data[platform].pop(key,None);save(data)
+
+# Account-specific OAuth context for secondary YouTube destinations.
+# Context is propagated through asyncio.to_thread, never a global token swap.
+from contextvars import ContextVar
+from contextlib import contextmanager
+yt_context=ContextVar("youtube_account",default=None)
+@contextmanager
+def youtube_context(key):
+    token=yt_context.set(key)
+    try:yield
+    finally:yt_context.reset(token)
+def default_connection(platform):
+    return {"key":"","url":connections.URLS[platform],"auto":False,"bitrate":6000}
+def set_connection(platform,key,config):
+    with LOCK:
+        data=load()
+        if key not in data[platform]:raise HTTPException(404,"Account not saved")
+        data[platform][key]["connection"]=config
+        save(data)
