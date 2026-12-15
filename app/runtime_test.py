@@ -363,4 +363,33 @@ class MultiOutputTests(unittest.IsolatedAsyncioTestCase):
             start.assert_not_awaited()
             self.assertEqual(m.managed_phase,"blocked")
 
+class ObsCredentialsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_obs_recovery_access(self):
+        from . import sessions
+        import json
+        from urllib.parse import parse_qs, urlsplit
+        async def call(method, headers):
+            messages=[]
+            async def send(message): messages.append(message)
+            async def receive(): return {"type":"http.request","body":b"","more_body":False}
+            await m.app({"type":"http","asgi":{"version":"3.0"},"http_version":"1.1","method":method,"scheme":"https","path":"/api/obs/credentials","raw_path":b"/api/obs/credentials","query_string":b"","headers":headers,"client":("127.0.0.1",1234),"server":("test",443),"root_path":""},receive,send)
+            return messages[0]["status"],dict(messages[0]["headers"]),b"".join(x.get("body",b"") for x in messages[1:])
+        with tempfile.TemporaryDirectory() as tmp, patch.object(sessions,"DB",Path(tmp)/"sessions.sqlite"), patch.dict(os.environ,{"ADMIN_USER":"test","ADMIN_PASSWORD":"disposable-test-password","INGEST_USER":"fake obs","INGEST_PASSWORD":"fake&secret+? /"}):
+            cookie=(b"cookie",(sessions.COOKIE+"="+sessions.issue()).encode())
+            action=(b"x-bootneck-action",b"1")
+            for headers,expected in [([action],401),([cookie],403),([action,(b"cookie",b"bootneck_session=fake-dock-token")],401)]:
+                status,_,body=await call("POST",headers)
+                self.assertEqual(status,expected);self.assertNotIn(b"fake",body)
+            status,_,_=await call("GET",[cookie,action])
+            self.assertEqual(status,405)
+            status,headers,body=await call("POST",[cookie,action])
+            self.assertEqual(status,200);self.assertIn(b"no-store",headers[b"cache-control"])
+            data=json.loads(body)
+            self.assertEqual(data["server"],"rtmps://stream.bootneckhosting.com:1936")
+            self.assertEqual(urlsplit(data["key"]).path,"live")
+            self.assertEqual(parse_qs(urlsplit(data["key"]).query),{"user":["fake obs"],"pass":["fake&secret+? /"]})
+            with patch.dict(os.environ,{"INGEST_PASSWORD":""}):
+                status,headers,body=await call("POST",[cookie,action])
+                self.assertEqual(status,503);self.assertIn(b"no-store",headers[b"cache-control"]);self.assertNotIn(b"fake",body)
+
 if __name__=="__main__":unittest.main(verbosity=2)

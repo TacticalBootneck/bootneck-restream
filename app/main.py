@@ -59,6 +59,8 @@ def mutation(request: Request, user=Depends(authenticate)):
         raise HTTPException(403, "Missing action header")
 
 app.include_router(sessions.router(mutation))
+from . import obs_credentials
+app.include_router(obs_credentials.router(mutation))
 from . import activity, subscribers
 app.include_router(activity.router(authenticate,mutation))
 
